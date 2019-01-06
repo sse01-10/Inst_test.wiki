@@ -1,9 +1,9 @@
 Welcome to the Inst_test wiki!
 
-main
-　InstrumentWorker
+main<br>
+　InstrumentWorker<br>
 
-sub
-　calc
-　home
-　instrument
+sub<br>
+　calc<br>
+　home<br>
+　instrument<br>
