@@ -8,6 +8,220 @@ sub<br>
 　home<br>
 　instrument<br>
 
+
+def preprocessing_image(file_path, width, height, channel):
+    img = Image.open(file_path)
+
+    if (channel == 1):
+        img = img.convert('L')
+    else:
+        img = img.convert('RGB')
+
+    img = img.resize((width, height), Image.BICUBIC)
+    return image.img_to_array(img)
+
+def create_label_dic(target_dir):
+    dic = {}
+    files = os.listdir(target_dir)
+
+    for file in files:
+        if file == ".DS_Store":
+            continue
+
+        label = int(file.split("_")[0])
+
+        if label not in dic:
+            dic[label] = file.split("_")[1]
+
+    return dic
+
+def write_label_file(label_path, dic):
+    # 既存のラベルファイルを削除する
+    if os.path.exists(label_path):
+        os.remove(label_path)
+
+    f = open(label_path, 'w')
+    for key, value in dic.items():
+        label_text = str(key) + "," + value + "\n"
+        f.write(label_text)
+    f.close()
+
+def create_label_info(target_dir, label_path):
+    if label_path is None:
+        return
+    
+    dic = create_label_dic(target_dir)
+    write_label_file(label_path, dic)
+
+    return len(dic)
+
+def cleansing_datas(X_np_array, T_np_array, category_num, is_to_categorical):
+    X_np_array /= 255
+    if is_to_categorical == True:
+        T_np_array = to_categorical(T_np_array, category_num)
+    return X_np_array, T_np_array
+
+def load_images(target_dir, width, height, channel):
+    files = os.listdir(target_dir)
+    file_num = len(files)
+
+    X_np_array = np.zeros((file_num, height, width, channel))
+    T_np_array = np.zeros((file_num))
+
+    for index in range(0, file_num):
+        file = files[index]
+        if file == ".DS_Store":
+            continue
+            
+        file_path = target_dir + "/" + file   
+        img_array = preprocessing_image(file_path, width, height, channel)
+            
+        # 教師ラベルは、ファイル名の先頭
+        label =int(file.split("_")[0])
+
+        X_np_array[index] = np.reshape(img_array, (1, height, width, channel))
+        T_np_array[index] = label
+
+        if index % 100 == 0:
+            print( str(index) + "/"+ str(file_num) + " files loaded")
+
+    return X_np_array, T_np_array
+
+#---ファイル名のルール------
+# 『ID_名前_xxx.拡張子』
+#
+#  ID   :教師ラベル
+#  名前 :アプリで表示するため
+#
+#  /target_dir
+#    |
+#    |-train
+#    |  |-000_りんご_1.png
+#    |  |-000_りんご_2.png
+#    |  |-000_りんご_3.png
+#    |  |-001_みかん_1.png
+#    |  |-001_みかん_2.png
+#    |  |-001_みかん_3.png
+#    |
+#    |-test
+#    |  |-000_りんご_4.png
+#    |  |-001_みかん_4.png
+#
+def load_data_and_label(target_dir, width, height, channel, label_path):
+    print("load_data start")
+    
+    category_num = create_label_info(target_dir, label_path)
+    X_np_array, T_np_array = load_images(target_dir, width, height, channel)
+    X_np_array, T_np_array = cleansing_datas(X_np_array, T_np_array, category_num)
+    
+    print("load_data end")
+    return X_np_array, T_np_array, category_num
+
+def load_data(target_dir, width, height, channel, category_num):
+    X_np_array, T_np_array = load_images(target_dir, width, height, channel)
+    X_np_array, T_np_array = cleansing_datas(X_np_array, T_np_array, category_num)
+    return X_np_array, T_np_array
+
+def delete_last(np_array, frame_num):
+    for step in range(0, frame_num):
+        last_element = np_array.shape[2]
+        np_array = np.delete(np_array, [last_element - 3, last_element - 2, last_element - 1], axis = 2)
+    return np_array
+
+def delete_first(np_array, sequence_length, channel):
+    while(sequence_length < (np_array.shape[2] / channel)):
+        np_array = np.delete(np_array, [0, 1, 2], axis = 2)
+
+    if(sequence_length == (np_array.shape[2] / channel)):
+        return np_array
+    else:
+        return None
+
+def load_sequence_images(target_dir, width, height, channel, sequence_length):
+    files = os.listdir(target_dir)
+    files.sort()
+    file_num = len(files)
+
+    current_scenario = -1
+    frame_num = 0
+    np_index = 0
+    progress = 0
+
+    X_np_array = np.zeros((file_num, height, width, channel * sequence_length))
+    F_np_array = np.zeros((file_num))
+    T_np_array = np.zeros((file_num))
+
+    sequence_np_array = np.ndarray(shape = (height, width, channel * 0))
+
+    for file in files:
+        if file == ".DS_Store":
+            continue
+                
+        fields = file.split("_")
+        
+        scenario = int(fields[2])
+        if current_scenario != scenario:
+            sequence_np_array = np.ndarray(shape = (height, width, channel * 0))
+            current_scenario = scenario
+            frame_num = 0
+
+        file_path = target_dir + "/" + file   
+        img_array = preprocessing_image(file_path, width, height, channel)
+
+        sequence_np_array = np.c_[sequence_np_array, img_array]
+
+        if sequence_length == (sequence_np_array.shape[2] / channel):
+            X_np_array[np_index] = sequence_np_array
+            sequence_np_array = np.delete(sequence_np_array, [0, 1, 2], axis = 2)
+
+            label =int(fields[0])
+            T_np_array[np_index] = label
+
+            F_np_array[np_index] = frame_num
+
+            np_index += 1
+
+        frame_num += 1
+        progress += 1
+        if progress % 100 == 0:
+            print( str(progress) + "/"+ str(file_num) + " files loaded")
+
+
+    X_np_array = np.resize(X_np_array, (np_index, height, width, channel * sequence_length))
+    F_np_array = np.resize(F_np_array, (np_index,))
+    T_np_array = np.resize(T_np_array, (np_index,))
+
+    return X_np_array, T_np_array, F_np_array
+
+def load_sequence_data_and_label(target_dir, width, height, channel, sequence_length, label_path, is_categorical = True):
+    print("load_data start")
+
+    if is_categorical == True:
+        category_num = create_label_info(target_dir, label_path)
+    else:
+        category_num = 1
+
+    X_np_array, T_np_array, F_np_array = load_sequence_images(target_dir, width, height, channel, sequence_length)
+    X_np_array, T_np_array = cleansing_datas(X_np_array, T_np_array, category_num, is_categorical)
+    
+    print("load_data end")
+    return X_np_array, T_np_array, F_np_array, category_num
+
+def load_sequence_data(target_dir, width, height, channel, sequence_length, category_num, is_categorical = True):
+    X_np_array, T_np_array, F_np_array = load_sequence_images(target_dir, width, height, channel, sequence_length)
+    X_np_array, T_np_array = cleansing_datas(X_np_array, T_np_array, category_num, is_categorical)
+    return X_np_array, T_np_array, F_np_array
+
+
+
+
+
+
+
+
+
+
+
 import numpy as np
 from tensorflow.python.keras.applications.vgg16 import VGG16
 from tensorflow.python.keras.applications.inception_v3 import InceptionV3
