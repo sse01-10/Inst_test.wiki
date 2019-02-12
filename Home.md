@@ -8,6 +8,14 @@ sub<br>
 　home<br>
 　instrument<br>
 
+import numpy as np
+import os
+from PIL import Image
+from tensorflow.python.keras.preprocessing import image
+from tensorflow.python.keras.utils import to_categorical
+import csv
+import random
+
 
 def preprocessing_image(file_path, width, height, channel):
     img = Image.open(file_path)
