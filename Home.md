@@ -18,7 +18,6 @@ sub<br>
 　home<br>
 　instrument<br>
 
-
 # coding: shift-JIS
 
 from PIL import Image
@@ -90,10 +89,14 @@ class bias(object):
         # ここで、事前にゴールがどこかを設定しておく?
         print(self.maze_list)
         print(len(self.maze_list[0]))
+        # x,y,ch0~4
         self.maze_current = self.maze_list[random.randint(0,len(self.maze_list[0])-1)]
+        print(maze_current)
+        print(maze_current.shape)
         self.currentX = random.randint(0,self.width-1)
         self.currentY = random.randint(0,self.height-1)
-        self.currentState = self.maze_current[self.currentX,self.currentY]
+        # ch0~4
+        self.currentState = self.maze_current[self.currentY,self.currentX]
 
         # self.piece_numbers = self.start_piece_numbers[:]
 
@@ -135,7 +138,10 @@ class bias(object):
         if is_overRange() == True:
             self.currentY -= 1
         else:
-            state = self.maze_current[self.currentX,self.currentY+1]
+            #案1
+            state = self.maze_current[self.currentY+1,self.currentX]
+            #案2
+            state = [self.currentX, self.currentY +1 ,self.maze_current[self.currentY+1,self.currentX]]
             return state #ここに5ch分のデータが入ってる 
 
     def down_action_state(self):
@@ -179,7 +185,7 @@ class bias(object):
     def is_completed(self):
         # selfかどうかは検討
         # centerBiasはtranには利用したくはないが、状態しては持っておく必要がある
-        if self.centerBias > threshold:
+        if self.currentState[4] > threshold:
             is_completed = True
         else:
             is_completed = False
@@ -236,7 +242,24 @@ class bias(object):
         if state != None:
             states.append(state)
 
-        return states    
+        return states
+
+    #(stateは点p[0] = Y, p[1] = Xである前提)
+    def get_actions(self, state):
+          for v in self.movable_vec: 
+              y = state[0] + v[0] 
+              x = state[1] + v[1] 
+              # 範囲内なら追加
+              if (0 <= x < len(self.width) and 
+                     0 <= y < len(self.height)): 
+                     movables.append([y,x,self.maze_current[y,x]])  
+              
+          if len(movables) != 0: 
+              return movables 
+          else: 
+              return None 
+
+
 
 #チェック項目
 # 最初のレイヤーのinput_shapeの中身
@@ -355,24 +378,24 @@ episodes = 20000
 
 times = 100
 
-field = bias()
+env = bias()
 
 # e = epi
 for e in range(20000):
     # 初期状態リスト（バラバラになっている状態）を設定
-    bias.reset(field)
-    # ここで環境から状態を1つ取得
-    state = bias.get_state(field)
+    bias.reset(env)
+    # ここで環境から状態を1つ取得(つまり初期状態)
+    state = bias.get_state(env)
     # time = step
     for time in range(times):
         # 行動可能を調べてセット
         # ここで可能のみしか抽出されないからrewardでは判定の必要がない？
-        movables = bias.get_actionable(field)
+        movables = bias.get_actionable(state)
         
         next_state = dqn.choice_action(at, state, movables)
-        is_completed = bias.is_completed(field)
-        bias.set_state(field, next_state)
-        next_actionables = bias.get_actionable(field)
+        is_completed = bias.is_completed(env)
+        bias.set_state(env, next_state)
+        next_actionables = bias.get_actionable(env)
         dqn.remember_memory(state, next_state, bias.get_reward(), next_actionables, is_completed)
         if is_completed or time == (times - 1):
             if e % 1000 == 0:
