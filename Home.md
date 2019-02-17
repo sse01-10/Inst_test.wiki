@@ -20,7 +20,6 @@ sub<br>
 
 
 
-
 # coding: shift-JIS
 from PIL import Image
 import os
@@ -41,26 +40,27 @@ class bias(object):
         self.maze_list = []
         self.e_list = []
         self.maze_current = []
+        self.display_list = []
 
         self.currentX = 0
         self.currentY = 0
         self.currentState = []   #ここにはv1,v2,v3,v4,solarが入っている
         self.step = 1
-        self.threshold = 0.66
+        self.threshold = 0.65
         # データ読み込み
-        npx = np.loadtxt('MNIST\\20190212_train.csv',delimiter=",")
-        print(npx)
-        print(npx.shape)
-        # (183,15,8,5)になるはず
-        self.maze_list = np.reshape(npx,[-1,self.height,self.width,self.channel])
+        
+        npx212 = np.loadtxt('MNIST\\20190212_train.csv',delimiter=",")
+        npx213 = np.loadtxt('MNIST\\20190213_train.csv',delimiter=",")
+        npx214 = np.loadtxt('MNIST\\20190214_train.csv',delimiter=",")
+        npx215 = np.loadtxt('MNIST\\20190215_train.csv',delimiter=",")
 
-        print(self.maze_list)
-        print(self.maze_list.shape)       
-
-        #self.pos_states = []
-        #self.piece_images = []
-        #self.piece_numbers = []
-        #self.start_piece_numbers = []
+        npx = []
+        npx.extend(npx212)
+        npx.extend(npx213)
+        npx.extend(npx214)
+        npx.extend(npx215)
+        # (183,8,15,5)になるはず
+        self.maze_list = np.reshape(npx,[-1,self.width,self.height,self.channel])
 
         self.limit_pos_H_x = 15
         self.limit_pos_L_x = 0
@@ -96,7 +96,8 @@ class bias(object):
         self.currentX = random.randint(0,self.width-1)
         self.currentY = random.randint(0,self.height-1)
         # ch0~4
-        self.currentState = self.maze_current[self.currentY,self.currentX]
+        self.currentState = self.maze_current[self.currentX,self.currentY]
+        self.display_list = self.maze_current
 
         # self.piece_numbers = self.start_piece_numbers[:]
 
@@ -104,8 +105,38 @@ class bias(object):
     def display(self, point=None):
         # 新しい要素としてコピーする(参照元には影響が無い)
         # field_data = copy.deepcopy(self.bias)
-        for line in maze_current:
-                print ("\t" + "%3s " * len(line) % tuple(line))
+        # (1,15,8,5) 
+        # line = array([[0.65, 0.63, 0.52, 0.53, 0.64],
+       #[0.64, 0.63, 0.52, 0.55, 0.65],
+       #[0.63, 0.62, 0.52, 0.58, 0.65],
+       #[0.64, 0.62, 0.53, 0.58, 0.67],
+       #[0.62, 0.6 , 0.53, 0.6 , 0.66],
+       #[0.61, 0.59, 0.56, 0.61, 0.67],
+       #[0.59, 0.55, 0.56, 0.62, 0.65],
+       #[0.58, 0.54, 0.57, 0.62, 0.65],
+       #[0.65, 0.64, 0.53, 0.53, 0.65],
+       #[0.63, 0.62, 0.52, 0.56, 0.65],
+       #[0.64, 0.62, 0.52, 0.57, 0.65],
+       #[0.62, 0.61, 0.53, 0.6 , 0.66],
+       #[0.61, 0.59, 0.53, 0.61, 0.66],
+       #[0.6 , 0.57, 0.54, 0.62, 0.65],
+       #[0.59, 0.56, 0.57, 0.63, 0.66]])
+       #一番仲の要素は5,次は15,最後は8
+        disp = []
+        for y in range (self.height):
+            x_list = []
+            for x in range(self.width):
+                x_list.append(self.maze_current[x,y,4])
+
+            disp.append(x_list)
+        disp[self.currentX][self.currentY] = 0.0
+    
+        for line in disp:
+            print ("\t" + "%3s " * len(line) % tuple(line))
+        #print(disp)
+        #for line in self.maze_current:
+            #print(line[-1][4])
+                #print ("\t" + "%3s " * len(line) % tuple(line))
 
     def right_action_state(self):
 
@@ -139,9 +170,9 @@ class bias(object):
             self.currentY -= 1
         else:
             #案1
-            state = self.maze_current[self.currentY+1,self.currentX]
+            state = self.maze_current[self.currentX,self.currentY+1]
             #案2
-            state = [self.currentX, self.currentY +1 ,self.maze_current[self.currentY+1,self.currentX]]
+            #state = [self.currentX, self.currentY +1 ,self.maze_current[self.currentY+1,self.currentX]]
             return state #ここに5ch分のデータが入ってる 
 
     def down_action_state(self):
@@ -250,12 +281,12 @@ class bias(object):
     def get_actions(self, state):
         movables = []
         for v in self.movable_vec: 
-            y = state[0] + v[0] 
-            x = state[1] + v[1] 
+            x = state[0] + v[0] 
+            y = state[1] + v[1] 
             # 範囲内なら追加
             if (0 <= x < self.width and 
                 0 <= y < self.height): 
-                movables.append([y,x,self.maze_current[y,x]])  
+                movables.append([x,y,self.maze_current[x,y]])  
               
         if len(movables) != 0: 
             return movables 
@@ -296,10 +327,10 @@ class DQN:
         # 元が図全体を入れているのであれば、下記{※2は謎。x,yの意味？}
         #model.add(Dense(128, input_shape=(2, 8,15,5), activation='relu'))
         # 元が各stateのみを入れているのであれば、下記{※2は謎}
-        model.add(Dense(128, input_shape=(2,7), activation='relu'))
+        model.add(Dense(64, input_shape=(2,4), activation='relu'))
         model.add(Flatten())
-        model.add(Dense(128, activation='relu'))
-        model.add(Dense(128, activation='relu'))
+        model.add(Dense(64, activation='relu'))
+        model.add(Dense(64, activation='relu'))
         model.add(Dense(1, activation='linear'))
         model.compile(loss="mse", optimizer=Adam(lr=0.0001))
         self.model = model
@@ -341,13 +372,11 @@ class DQN:
         max_action_value = -999
         for actionable in actionables:
             testState = []
-            testState.append(state[0])
-            testState.append(state[1])
             testState.extend(state[2])
+            testState.pop(-1)
             testAction = []
-            testAction.append(actionable[0])
-            testAction.append(actionable[1])
             testAction.extend(actionable[2])
+            testAction.pop(-1)
             #もともとはこれ！！
             #action_value = self.model.predict(np.array([[state, actionable]]))     
             action_value = self.model.predict(np.array([[testState, testAction]]))
@@ -371,14 +400,15 @@ class DQN:
             state, action, reward, next_state, next_movables, is_completed = minibatch[i]
             # input_states(5,5)
             testState = []
-            testState.append(state[0])
-            testState.append(state[1])
+            #testState.append(state[0])
+            #testState.append(state[1])
             testState.extend(state[2])
+            testState.pop(-1)
             testAction = []
-            testAction.append(action[0])
-            testAction.append(action[1])
+            #testAction.append(action[0])
+            #testAction.append(action[1])
             testAction.extend(action[2])
-
+            testAction.pop(-1)
 
             input_action = [testState, testAction]   #[state, action]←左もともとはこれ！！
             if is_completed:
@@ -392,13 +422,16 @@ class DQN:
                     #リストの中のアレイをなくす。
                     #next_state = [5, 3, array([0.55, 0.58, 0...52, 0.63])]
                     abc = []
-                    abc.append(ii[0])
-                    abc.append(ii[1])
+                    #abc.append(ii[0])
+                    #abc.append(ii[1])
                     abc.extend(ii[2])
+                    #を教師情報を消す。
+                    abc.pop(-1)
                     defg = []
-                    defg.append(next_state[0])
-                    defg.append(next_state[1])
+                    #defg.append(next_state[0])
+                    #defg.append(next_state[1])
                     defg.extend(next_state[2])
+                    defg.pop(-1)
                     #np_next_s_a.append([next_state, ii])
                     #↑をしたに変更した。
                     #[[[...], [...]]]    
@@ -442,6 +475,8 @@ for e in range(episodes):
     # ここで環境から状態を1つ取得(つまり初期状態)
     #state = array([0.59, 0.61, 0.59, 0.58, 0.66]) になってしまっている。
     state = env.get_state()
+    env.display()
+    
     score = 0
     # time = step
     for time in range(times):
@@ -474,14 +509,13 @@ print("train complete!")
 bias.reset()
 bias.show()
 def test_sequence():
-  movables = bias.get_actions()
-  state = bias.get_state()
-  next_state = dqn.choice_best_action(state, movables)
-  bias.set_state(next_state)
-  bias.show()
+    movables = bias.get_actions()
+    state = bias.get_state()
+    next_state = dqn.choice_best_action(state, movables)
+    bias.set_state(next_state)
+    bias.show()
 
 for _ in range(100):
-  test_sequence()
-  if bias.is_completed():
-    break
-
+    test_sequence()
+    if bias.is_completed():
+        break
