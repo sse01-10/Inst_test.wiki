@@ -42,7 +42,7 @@ class bias(object):
         self.currentX = 0
         self.currentY = 0
         self.currentState = []   #ここにはv1,v2,v3,v4,solarが入っている
-        self.threshold = 0.66
+        self.threshold = 675
         # データ読み込み
         
         npx212 = np.loadtxt('MNIST\\20190212_train.csv',delimiter=",")
@@ -56,8 +56,9 @@ class bias(object):
         npx.extend(npx213)
         npx.extend(npx214)
         npx.extend(npx215)
+        
         # (183,8,15,5)になるはず
-        self.maze_list = np.reshape(npx,[-1,self.width,self.height,self.channel])
+        self.maze_list = np.reshape(npx218,[-1,self.width,self.height,self.channel])
 
         self.limit_pos_H_x = 15
         self.limit_pos_L_x = 0
@@ -69,12 +70,15 @@ class bias(object):
     def reset(self):
         # x,y,ch0~4
         self.maze_current = self.maze_list[random.randint(0,len(self.maze_list[0])-1)]
-        #print(self.maze_current)
-        #print(self.maze_current.shape)
         self.currentX = random.randint(0,self.width-1)
         self.currentY = random.randint(0,self.height-1)
         # ch0~4
-        self.currentState = self.maze_current[self.currentX,self.currentY]
+        self.currentState = []
+        self.currentState.append(self.currentX)
+        self.currentState.append(self.currentY)
+        
+        for i in self.maze_current[self.currentX,self.currentY]:
+            self.currentState.append(i)
         self.display_list = self.maze_current
 
     #displayはいずれ実装する。
@@ -93,22 +97,18 @@ class bias(object):
         self.display_list = disp
 
         disp[self.currentY][self.currentX] = 0.0
-        # いずれか
-        #disp[self.currentX,self.currentY,4] = 0.0
 
         for line in disp:
             print ("\t" + "%3s " * len(line) % tuple(line))
-        #print(disp)
-        #for line in self.maze_current:
-            #print(line[-1][4])
-                #print ("\t" + "%3s " * len(line) % tuple(line))
 
     def show(self):
          print("x: {}, y: {},".format(self.currentX, self.currentY))
 
 
     def is_completed(self):
-        if self.currentState[4] > self.threshold:
+        if len(self.currentState) > 10:
+            print("overrange(is_complete)")
+        if self.currentState[6] > self.threshold:
             is_completed = True
         else:
             is_completed = False
@@ -148,6 +148,8 @@ class bias(object):
         return is_overRange
 
     def get_state(self):
+        if len(self.currentState) == 5:
+            self.currentState = self.currentX + self.currentY + self.currentState
         return self.currentState
 
     def set_state(self, state):
@@ -157,16 +159,12 @@ class bias(object):
             self.currentY = state[1]
         else:
             self.currentState = state
-            #tmp = []
-            #tmp.extend(self.currentX,self,currentY)
-            #tmp.extend(state)
-            #state = tmp
 
     def get_actions(self, state):
         movables = []
         for v in self.movable_vec: 
-            x = self.currentX + v[0]#state[0] + v[0] 
-            y = self.currentY + v[1]#state[1] + v[1] 
+            x = state[0] + v[0]
+            y = state[1] + v[1]
             # 範囲内なら追加
             if (0 <= x < self.width and 
                 0 <= y < self.height): 
@@ -174,7 +172,6 @@ class bias(object):
                 movable = []
                 movable.extend([x,y])
                 movable.extend(self.maze_current[x,y])
-                #movable.extend(self.maze_current[x,y])
                 movables.append(movable)
               
         if len(movables) != 0: 
@@ -259,8 +256,6 @@ class DQN:
         state_tmp = self.removeInvalidStateForTrain(state)
         for actionable in actionables:
             action_tmp = self.removeInvalidStateForTrain(actionable)
-            #もともとはこれ
-            #action_value = self.model.predict(np.array([[state, actionable]]))     
             action_value = self.model.predict(np.array([[state_tmp, action_tmp]]))
             if action_value > max_action_value:
                 best_actions = [actionable,]
@@ -270,8 +265,10 @@ class DQN:
         return random.choice(best_actions)
 
     def removeInvalidStateForTrain(self,state):
-        if len(state) < 5:
-            return state
+        if len(state) == 5:
+            tmpState = np.array(state)
+            tmpState.pop(-1)
+            return tmpState
 
         validData = []#np.array(state[2:])
         validData.extend(state[2:])
@@ -291,31 +288,23 @@ class DQN:
         for i in range(batch_size):
             # state(1,5) , next_state(1,5), reward(1,1), next_actionables(5?,0~4) or (0~4,5?), is_completed(1)
             state, action, reward, next_state, next_movables, is_completed = minibatch[i]
-            # input_states(5,5)
+
             state = self.removeInvalidStateForTrain(state)
+
             action = self.removeInvalidStateForTrain(action)
+
+            next_state = self.removeInvalidStateForTrain(next_state)
 
             input_action = [state, action]
             if is_completed:
                 target = reward
             else:
                 next_rewards = []
-                np_next_s_a = []
-                #actionable(1,5) in next_actionabled(0~4,5)
+
                 for ii in next_movables:
-                    #next_rewards(X,1)
-                    #next_state = [5, 3, array([0.55, 0.58, 0...52, 0.63])]
                     ii = self.removeInvalidStateForTrain(ii)
-                    next_state = self.removeInvalidStateForTrain(next_state)
-                    #np_next_s_a.append([next_state, ii])
-                    #↑をしたに変更した。
-                    #np_next_s_a = np.array([[abc, defg]])
-                    #np_next_s_a=[[0.55, 0.52, 0.6, 0.5], [0.54, 0.53, 0.59, 0.5]]
-                    #np_next_s_a.extend([next_state, ii])
-                    #array([[0.64, 0.63, 0.51, 0.53],[0.63, 0.64, 0.52, 0.53]])
+                    
                     np_next_s_a = np.array([[next_state,ii]])
-                    #print(np_next_s_a)
-                        
                     next_rewards.append(self.model.predict(np_next_s_a))
                 # target(X,1)
                 target = reward + 0.9 * np.amax(np.array(next_rewards))
@@ -326,78 +315,11 @@ class DQN:
             #Y(batch_size,1,5)
             Yarr.append(target)
 
-        # n_x(s(t), s(t+1))の組合わせ
-        #array([[[list([0.62, 0.64, 0.53, 0.53]), list([0.61, 0.64, 0.53, 0.53])],
-        #[list([0.59, 0.64, 0.57, 0.52]), list([0.6, 0.65, 0.55, 0.52])],
-        #[list([0.54, 0.61, 0.61, 0.53]), list([0.56, 0.63, 0.61, 0.52])],
-        #[list([0.6, 0.64, 0.55, 0.53]), list([0.61, 0.64, 0.53, 0.53])],
-        #[list([0.55, 0.61, 0.62, 0.53]), list([0.56, 0.61, 0.6, 0.52])],
-        #[list([0.61, 0.64, 0.53, 0.53]), list([0.62, 0.64, 0.53, 0.53])],
-        #[list([0.62, 0.51]), list([0.55, 0.55, 0.61, 0.53])],
-        #[list([0.62, 0.65, 0.53, 0.52]), list([0.61, 0.64, 0.53, 0.53])],
-        #[list([0.6, 0.65, 0.55, 0.52]), list([0.59, 0.64, 0.57, 0.52])],
-        #[list([0.56, 0.58, 0.63, 0.52]), list([0.56, 0.55, 0.61, 0.52])],
-        #[list([0.59, 0.64, 0.57, 0.52]), list([0.6, 0.65, 0.55, 0.52])],
-        #[list([0.57, 0.63, 0.59, 0.52]), list([0.56, 0.62, 0.6, 0.52])],
-        #[list([0.57, 0.63, 0.59, 0.53]), list([0.57, 0.63, 0.59, 0.52])],
-        #[list([0.54, 0.61, 0.63, 0.53]), list([0.55, 0.62, 0.62, 0.53])],
-        #[list([0.56, 0.63, 0.61, 0.52]), list([0.55, 0.62, 0.59, 0.53])],
-        #[list([0.54, 0.61, 0.62, 0.53]), list([0.55, 0.62, 0.62, 0.53])],
-        #[list([0.6, 0.64, 0.56, 0.53]), list([0.63, 0.64, 0.53, 0.52])],
-        #[list([0.55, 0.59, 0.62, 0.52]), list([0.54, 0.59, 0.61, 0.52])],
-        #[list([0.57, 0.63, 0.59, 0.53]), list([0.59, 0.64, 0.57, 0.52])],
-        #[list([0.55, 0.62, 0.59, 0.53]), list([0.56, 0.63, 0.59, 0.54])],
-        #[list([0.57, 0.63, 0.59, 0.53]), list([0.59, 0.64, 0.57, 0.52])],
-        #[list([0.6, 0.65, 0.55, 0.52]), list([0.61, 0.65, 0.54, 0.52])],
-        #[list([0.55, 0.62, 0.59, 0.53]), list([0.56, 0.63, 0.59, 0.54])],
-        #[list([0.56, 0.59, 0.63, 0.52]), list([0.55, 0.61, 0.62, 0.53])],
-        #[list([0.56, 0.61, 0.6, 0.52]), list([0.55, 0.61, 0.62, 0.53])],
-        #[list([0.57, 0.63, 0.59, 0.52]), list([0.57, 0.63, 0.59, 0.53])],
-        #[list([0.56, 0.63, 0.59, 0.54]), list([0.57, 0.63, 0.59, 0.52])],
-        #[list([0.54, 0.59, 0.61, 0.52]), list([0.54, 0.61, 0.62, 0.53])],
-        #[list([0.56, 0.63, 0.61, 0.52]), list([0.55, 0.62, 0.59, 0.53])],
-        #[list([0.61, 0.64, 0.53, 0.53]), list([0.6, 0.64, 0.55, 0.53])],
-        #[list([0.57, 0.63, 0.59, 0.53]), list([0.57, 0.63, 0.59, 0.52])],
-        #[list([0.56, 0.63, 0.61, 0.52]), list([0.56, 0.61, 0.6, 0.52])]]],
-        #dtype=object)
-        #np_X = np.array([Xarr])
-        
-        # n_y(s(t), s(t+1))の組合わせ
-        #array([[-0.07709858],
-        #[-0.08065377],
-       #[-0.08251219],
-       #[-0.07709858],
-       #[-0.08000101],
-       #[-0.07648298],
-       #[-0.07340308],
-       #[-0.07709858],
-       #[-0.07889476],
-       #[-0.07187353],
-       #[-0.08065377],
-       #[-0.08084095],
-       #[-0.0816555 ],
-       #[-0.0828318 ],
-       #[-0.08090336],
-       #[-0.0828318 ],
-       #[-0.07591735],
-       #[-0.08022423],
-       #[-0.07889476],
-       #[-0.07948696],
-       #[-0.07889476],
-       ##[-0.07908929],
-       #[-0.07948696],
-       ##[-0.08091594],
-       #[-0.08091594],
-       #[-0.0812988 ],
-       #[-0.08094954],
-       #[-0.08137543],
-       #[-0.08090336],
-       #[-0.07846465],
-       #[-0.08094954],
-       #[-0.08000101]])
         np_Y = np.array([Yarr]).T
         #Error when checking input: expected dense_1_input to have 3 dimensions, but got array with shape (32, 2)
-        self.model.fit([Xarr], np_Y, epochs=10, verbose=1)
+        ab = np.array(Xarr)
+
+        self.model.fit([Xarr], np_Y, epochs=1, verbose=1)
         if self.epsilon > 0.01:
             self.epsilon *= 0.9999
 
@@ -409,9 +331,9 @@ class DQN:
 #start
 dqn = DQN()
 
-episodes = 200
+episodes = 500
 
-times = 100
+times = 50
 
 env = bias()
 
@@ -421,7 +343,7 @@ for e in range(episodes):
     env.reset()
     # ここで環境から状態を1つ取得(つまり初期状態)
     state = env.get_state()
-    env.display()
+    #env.display()
     
     score = 0
     # time = step
@@ -435,34 +357,54 @@ for e in range(episodes):
         is_completed = env.is_completed()
         reward = env.get_reward()
         score = score + reward
+        #next_state、つまりactionがおかしいときがある。
         next_state = action
         env.set_state(next_state)
         next_movables = env.get_actions(next_state)
         dqn.remember_memory(state, action, reward, next_state, next_movables, is_completed)
         if is_completed or time == (times - 1):
-            print("")
-            if e % 1000 == 0:
+            #print("")
+            if e % 10 == 0:
                 print("episode: {}, score: {}, time {}".format(e, score, time))
             break
         state = next_state
-        env.show()
+        #env.show()
 
     dqn.replay_experience(32)
 
 
 print("train complete!")
-env.reset()
-env.display()
-state = env.get_state()
+
     #検証
 def test_sequence():
-    movables = env.get_actions(state)
-    state = env.get_state()
-    next_state = dqn.choice_best_action(state, movables)
-    env.set_state(next_state)
+    movables = env.get_actions(stateT)
+    stateT = env.get_state()
+    next_stateT = dqn.choice_best_action(stateT, movables)
+    env.set_state(next_stateT)
     env.display()
 
-for _ in range(100):
-    test_sequence()
-    if env.is_completed():
-        break
+
+for _ in range(5):
+    print("")
+    print("")
+    env.reset()
+    #env.display()
+    stateT = env.get_state()
+    steps = 0
+    scoreT = 0
+    env.display()
+    for _ in range(100):
+        movables = env.get_actions(stateT)
+        stateT = env.get_state()
+        action = dqn.choice_best_action(stateT, movables)
+        reward = env.get_reward()
+        scoreT = scoreT + reward
+        env.set_state(action)
+        stateT = action
+        print("current X: {0} \t Y: {1}\n".format(stateT[0], stateT[1]))
+        #print("current step: {0} \t score: {1}\n".format(steps, scoreT))
+        #env.display()
+        #test_sequence()
+        if env.is_completed():
+            print("goal!")
+            break
