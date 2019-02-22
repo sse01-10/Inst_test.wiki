@@ -17,394 +17,935 @@ sub<br>
 　calc<br>
 　home<br>
 　instrument<br>
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Navigation;
+using System.Windows.Shapes;
+using System.Configuration;
+using System.IO;
+
+/// <summary>
+/// System.ConfigurationManagerを参照に追加すること
+/// </summary>
+
+namespace Como.UserControl.Monitor
+{
+    /// <summary>
+    /// Monitor.xaml の相互作用ロジック
+    /// </summary>
+    public partial class Monitor : System.Windows.Controls.UserControl
+    {
+        /// <summary>
+        /// </summary>
+        String PYTHON_EXE = ConfigurationManager.AppSettings["PYTHON EXE"];
+
+        /// <summary>
+        /// </summary>
+        /// <add key="PYTHON REVERSI APP" value="Resources\Reversi\ReversiLearning.py" />
+        String PYTHON_APP = ConfigurationManager.AppSettings["PYTHON REVERSI APP"];
+
+        // Python用
+        Process _process = new Process();
+        StreamReader _reader;
+        StreamWriter _writer;
+        Boolean _opend = false;
+
+        const Int32 FIELD_X = 15;
+        const Int32 FIELD_Y = 8;
+
+        ViewModel _viewModel = new ViewModel();
+        //ObservableCollection<GridRow> _girdMonitor = new ObservableCollection<GridRow>();
+        MainModel _mainModel;
+
+        Random _random = new Random(5);
+        public Monitor()
+        {
+            InitializeComponent();
+            _mainModel = new MainModel(_viewModel);
+            this.DataContext = _viewModel;
+        }
+
+        async private void button1_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                await Step();
+            }
+            catch
+            { }
+
+        }
+
+        private void button2_Click(object sender, RoutedEventArgs e)
+        {
+
+            // Pythonが起動していなければエラー
+            if (!_opend)
+            {
+                _viewModel.InfoText1 = "Pythonが起動していません。";
+                return;
+            }
+
+            try
+            {
+                // ボタン操作を固定する
+                //EnableButton(false);
+
+                // 強化学習メイン処理
+                _viewModel.InfoText1 = "強化学習開始";
+                button2.Content = "学習中";
+                _mainModel.ReinforcementLearningProc(_viewModel, _reader, _writer);
 
 
-# coding: shift-JIS
-
-from PIL import Image
-import os
-import sys
-import random
-import numpy as np
-import matplotlib.pyplot as plt
-import pandas as pd
-
-class bias(object):
-    def __init__(self):
-        # 0213現在、サイズは固定にしている(Y,X) = (8,15)
-        self.width = 15
-        self.height =8
-        self.channel = 5
-        self.maze_list = []
-        self.maze_current = []
-        self.display_list = []
-
-        self.currentX = 0
-        self.currentY = 0
-        self.currentState = []   #ここにはv1,v2,v3,v4,solarが入っている
-        self.threshold = 675
-        # データ読み込み
-        
-        npx212 = np.loadtxt('MNIST\\20190212_train.csv',delimiter=",")
-        npx213 = np.loadtxt('MNIST\\20190213_train.csv',delimiter=",")
-        npx214 = np.loadtxt('MNIST\\20190214_train.csv',delimiter=",")
-        npx215 = np.loadtxt('MNIST\\20190215_train.csv',delimiter=",")
-        npx218 = np.loadtxt('MNIST\\20190218_train.csv',delimiter=",")
-
-        npx = []
-        npx.extend(npx212)
-        npx.extend(npx213)
-        npx.extend(npx214)
-        npx.extend(npx215)
-        
-        # (183,8,15,5)になるはず
-        self.maze_list = np.reshape(npx218,[-1,self.width,self.height,self.channel])
-
-        self.limit_pos_H_x = 15
-        self.limit_pos_L_x = 0
-        self.limit_pos_H_y = 8
-        self.limit_pos_L_y = 0
-
-        self.movable_vec = [[1,0],[-1,0],[0,1],[0,-1]] 
-
-    def reset(self):
-        # x,y,ch0~4
-        self.maze_current = self.maze_list[random.randint(0,len(self.maze_list[0])-1)]
-        self.currentX = random.randint(0,self.width-1)
-        self.currentY = random.randint(0,self.height-1)
-        # ch0~4
-        self.currentState = []
-        self.currentState.append(self.currentX)
-        self.currentState.append(self.currentY)
-        
-        for i in self.maze_current[self.currentX,self.currentY]:
-            self.currentState.append(i)
-        self.display_list = self.maze_current
-
-    #displayはいずれ実装する。
-    def display(self, point=None):
-        # 新しい要素としてコピーする(参照元には影響が無い)
-        # field_data = copy.deepcopy(self.bias)
-        disp = []
-        for y in range (self.height):
-            x_list = []
-            for x in range(self.width):
-                x_list.append(self.maze_current[x,y,4])
-
-            disp.append(x_list)
-
-        #最後はここにコピーして "@@"のみを更新する方式に変える
-        self.display_list = disp
-
-        disp[self.currentY][self.currentX] = 0.0
-
-        for line in disp:
-            print ("\t" + "%3s " * len(line) % tuple(line))
-
-    def show(self):
-         print("x: {}, y: {},".format(self.currentX, self.currentY))
+            }
+            finally
+            {
+            }
 
 
-    def is_completed(self):
-        if len(self.currentState) > 10:
-            print("overrange(is_complete)")
-        if self.currentState[6] > self.threshold:
-            is_completed = True
-        else:
-            is_completed = False
 
-        return is_completed
+        }
+
+        private void reversi_filed_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        {
+            var elem = e.MouseDevice.DirectlyOver as FrameworkElement;
+            if (elem != null)
+            {
+                DataGridCell cell = elem.Parent as DataGridCell;
+
+                if (cell != null)
+                {
+                    GridRow rR = (GridRow)filed.SelectedItem;
+                    //_mainModel.ReversiFiledClick(rR.INDEX, cell.Column.Header.ToString());
+                }
+                else
+                {
+                    //セルじゃない
+                    //_viewModel.InfoText1 = "セルじゃないところを押したよ";
+                }
+            }
+        }
+
+        private void reversi_filed_AutoGeneratingColumn(object sender, DataGridAutoGeneratingColumnEventArgs e)
+        {
+            if (e.PropertyName == "INDEX")
+            {
+                e.Cancel = true;
+            }
+        }
+
+        Task Step()
+        {
+            return Task.Run(() =>
+            {
+                _viewModel.GridField[0]._20 = "〇";
+
+                ProcessStartInfo processStartInfo = new ProcessStartInfo(PYTHON_EXE);
+                processStartInfo.UseShellExecute = false;
+                processStartInfo.RedirectStandardOutput = true;
+                processStartInfo.RedirectStandardInput = true;
+
+                processStartInfo.Arguments = PYTHON_APP;
+                _process.StartInfo = processStartInfo;
+
+                _process.Start();
+
+                _reader = _process.StandardOutput;
+                _writer = _process.StandardInput;
+
+                _opend = true;
+
+                //ここでPythonからの要求を処理する
+                try
+                {
+                    String result = "";
+                    while (true)
+                    {
+                        result = _reader.ReadLine();
+
+                        if (result != null)
+                        {
+                            Console.WriteLine(result);
+                            if (result.Equals(MainModel.ZERO_RECEIVE_EXE_START))
+                            {
+                                _writer.WriteLine("test_start");
+                                _writer.Flush();
+                                result = _reader.ReadLine();
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            throw new Exception();
+                        }
+                    }
+                }
+                catch
+                {
+                    if (_process != null)
+                    {
+                        _process.Close();
+                    }
+                    _opend = false;
+                }
+
+            });
+        }
 
 
-    def get_reward(self):
-        reward = 0
-
-        if self.is_overRanges():
-            reward = -1
-        elif self.is_completed():
-            reward = 100
-
-        return reward
-
-    def is_overRanges(self):
-        is_overRange = False
-
-        if self.currentX > self.limit_pos_H_x or self.currentX < self.limit_pos_L_x:
-            is_overRange = True
-        elif self.currentY > self.limit_pos_H_y or self.currentY < self.limit_pos_L_y:
-            is_overRange = True
-
-        return is_overRange
-
-    
-    def is_overRange(self,state):
-        is_overRange = False
-
-        if state[0] > self.limit_pos_H_x or state[0] < self.limit_pos_L_x:
-            is_overRange = True
-        elif state[1] > self.limit_pos_H_y or state[1] < self.limit_pos_L_y:
-            is_overRange = True
-
-        return is_overRange
-
-    def get_state(self):
-        if len(self.currentState) == 5:
-            self.currentState = self.currentX + self.currentY + self.currentState
-        return self.currentState
-
-    def set_state(self, state):
-        if len(state) > 5:
-            self.currentState = state
-            self.currentX = state[0]
-            self.currentY = state[1]
-        else:
-            self.currentState = state
-
-    def get_actions(self, state):
-        movables = []
-        for v in self.movable_vec: 
-            x = state[0] + v[0]
-            y = state[1] + v[1]
-            # 範囲内なら追加
-            if (0 <= x < self.width and 
-                0 <= y < self.height): 
-                #extend?
-                movable = []
-                movable.extend([x,y])
-                movable.extend(self.maze_current[x,y])
-                movables.append(movable)
-              
-        if len(movables) != 0: 
-            return movables 
-        else: 
-            return None 
 
 
+
+        public class GridRow : INotifyPropertyChanged
+        {
+            const String CURRENT_POS = "〇";
+            const String GOAL_POS = "G";
+            const String START_POS = "S";
+            const String INVALID_POS = "　";
+            public event PropertyChangedEventHandler PropertyChanged;
+            private void OnPropertyChanged(string propertyName)
+            {
+                if (PropertyChanged != null)
+                {
+                    PropertyChanged(this, new PropertyChangedEventArgs(propertyName));
+                }
+            }
+
+            public int _index;
+            public string _a;
+            public string _b;
+            public string _c;
+            public string _d;
+            public string _e;
+            public string _f;
+            public string _g;
+            public string _h;
+
+            public string _0
+            {
+                get
+                {
+                    return _a;
+                }
+                set
+                {
+                    _a = value;
+                    OnPropertyChanged("_10");
+                }
+            }
+            public string _10
+            {
+                get
+                {
+                    return _b;
+                }
+                set
+                {
+                    _b = value;
+                    OnPropertyChanged("_10");
+                }
+            }
+            public string _20
+            {
+                get
+                {
+                    return _c;
+                }
+                set
+                {
+                    _c = value;
+                    OnPropertyChanged("_20");
+                }
+            }
+            public string _30
+            {
+                get
+                {
+                    return _d;
+                }
+                set
+                {
+                    _d = value;
+                    OnPropertyChanged("_30");
+                }
+
+            }
+            public string _40
+            {
+                get
+                {
+                    return _e;
+                }
+                set
+                {
+                    _e = value;
+                    OnPropertyChanged("_40");
+                }
+            }
+            public string _50
+            {
+                get
+                {
+                    return _f;
+                }
+                set
+                {
+                    _f = value;
+                    OnPropertyChanged("_50");
+                }
+
+            }
+            public string _60
+            {
+                get
+                {
+                    return _g;
+                }
+                set
+                {
+                    _g = value;
+                    OnPropertyChanged("_60");
+                }
+            }
+            public string _70
+            {
+                get
+                {
+                    return _h;
+                }
+                set
+                {
+                    _h = value;
+                    OnPropertyChanged("_70");
+                }
+            }
+
+            public string _80
+            {
+                get
+                {
+                    return _h;
+                }
+                set
+                {
+                    _h = value;
+                    OnPropertyChanged("_80");
+                }
+            }
+
+            public string _90
+            {
+                get
+                {
+                    return _h;
+                }
+                set
+                {
+                    _h = value;
+                    OnPropertyChanged("_90");
+                }
+            }
+
+            public string _100
+            {
+                get
+                {
+                    return _h;
+                }
+                set
+                {
+                    _h = value;
+                    OnPropertyChanged("_100");
+                }
+            }
+
+            public string _110
+            {
+                get
+                {
+                    return _h;
+                }
+                set
+                {
+                    _h = value;
+                    OnPropertyChanged("_110");
+                }
+            }
+
+            public string _120
+            {
+                get
+                {
+                    return _h;
+                }
+                set
+                {
+                    _h = value;
+                    OnPropertyChanged("_120");
+                }
+            }
+
+
+            public GridRow(Int32 index)
+            {
+                INDEX = index;
+                _0 = INVALID_POS;
+                _10 = INVALID_POS;
+                _20 = INVALID_POS;
+                _30 = INVALID_POS;
+                _40 = INVALID_POS;
+                _50 = INVALID_POS;
+                _60 = INVALID_POS;
+                _70 = INVALID_POS;
+                _80 = INVALID_POS;
+                _90 = INVALID_POS;
+                _100 = INVALID_POS;
+                _110 = INVALID_POS;
+                _70 = INVALID_POS;
+            }
+
+
+            public GridRow Clone()
+            {
+                return (GridRow)MemberwiseClone();
+            }
+
+            public int INDEX
+            {
+                get
+                {
+                    return _index;
+                }
+                set
+                {
+                    _index = value;
+                    OnPropertyChanged("A");
+                }
+            }
+        }
+
+        public class ViewModel : INotifyPropertyChanged
+        {
+            public event PropertyChangedEventHandler PropertyChanged;
+            private void OnPropertyChanged(String propertyName)
+            {
+                if (PropertyChanged != null)
+                {
+                    PropertyChanged(this, new PropertyChangedEventArgs(propertyName));
+                }
+            }
+
+            public ViewModel()
+            {
+                InfoText1 = "初期化したよ";
+                InfoText2 = "初期化したよ";
+
+                GridField = new ObservableCollection<GridRow>();
+                BindingOperations.EnableCollectionSynchronization(this.GridField, new object());
+                GridField.Add(new GridRow(1));
+
+                RowSize = 5;
+                ColumnSize = 4;
+            }
+
+            public Boolean IsSlowly
+            {
+                get;
+                set;
+            }
+
+            String _infoText1;
+            public String InfoText1
+            {
+                get
+                {
+                    return _infoText1;
+                }
+
+                set
+                {
+                    _infoText1 = value;
+                    OnPropertyChanged("InfoText1");
+                }
+            }
+
+            String _infoText2;
+            public String InfoText2
+            {
+                get
+                {
+                    return _infoText2;
+                }
+
+                set
+                {
+                    _infoText2 = value;
+                    OnPropertyChanged("InfoText2");
+                }
+            }
+
+            String _infoText3;
+            public String InfoText3
+            {
+                get
+                {
+                    return _infoText3;
+                }
+
+                set
+                {
+                    _infoText3 = value;
+                    OnPropertyChanged("InfoText3");
+                }
+            }
+
+            public Int32 RowSize
+            {
+                get;
+                set;
+            }
+
+            public Int32 ColumnSize
+            {
+                get;
+                set;
+            }
+
+            ObservableCollection<GridRow> _filed;
+            public ObservableCollection<GridRow> GridField
+            {
+                get
+                {
+                    return _filed;
+                }
+
+                set
+                {
+                    _filed = value;
+                    OnPropertyChanged("GridField");
+                }
+            }
+        }
+
+        public class FieldModel
+        {
+            public void ResetField(ViewModel viewModel)
+            {
+                viewModel.GridField.Clear();
+
+                for (Int32 rows = 0; rows < viewModel.RowSize; rows++)
+                {
+                    viewModel.GridField.Add(new GridRow(rows));
+                }
+            }
+        }
+
+        public class MainModel
+        {
+            FieldModel _fieldModel = new FieldModel();
+            bool _isFiledLook = false;
+            bool _isStart = false;
+
+            // 強化学習用
+            StreamReader _reader = null;
+            StreamWriter _writer = null;
+
+
+            // 強化学習の定数　1手打つのに先読みする数　論文では1600
+            const int ZERO_TRAIALS = 500;
+
+            // 強化学習の定数　セルフプレイ時に次の1手をランダムに選択する確率
+            const double ZERO_THRESHOLD = 0.2;
+
+            // 強化学習の定数　次の1手を試行回数に応じてランダムに選択する閾値(手番)
+            const int ZERO_TIMES_THRESHOLD = 5;
+
+            // 強化学習の定数　全てが終わるまでにセルフプレイする回数　論文では4900000
+            const int ZERO_GAME_MAX = 1000;
+
+            // 強化学習の定数　1回パラメータ更新するまでにセルフプレイする回数　論文では25000
+            const int ZERO_SELF_PLAY = 5;
+
+            // 強化学習の定数　パラメータ更新用に使用するセルフプレイログを過去何回分を母数とするか　論文では500000
+            const int ZERO_DENOMINATOR = 100;
+
+            // 強化学習の定数　パラメータ更新用にランダム抽出するセルフプレイログの数　論文では2048
+            const int ZERO_SAMPLES = 1;
+
+            // 強化学習の定数　評価対戦をするまでにセルフプレイモデルのパラメータ更新を行う回数　論文では1000
+            const int ZERP_UPDATE_THRESHOLD = 1;
+
+            // 強化学習の定数　評価対戦(パラメータ更新済みセルフプレイモデルVS過去最強モデル)する回数　論文では400
+            const int ZERO_EVALUATIONS = 5;
+
+            // 強化学習の定数　評価対戦で最強モデルを更新するための勝率
+            const double ZERO_EVALUATION_RATO = 0.55;
+
+            // 強化学習Python呼び出し用定数　セルフプレイモデルのパラメータ更新実行
+            public const string ZERO_CALL_LEARNING = "LEARNING";
+
+            // 強化学習Python呼び出し用定数　セルフプレイモデルの推論実行
+            public const string ZERO_CALL_PREDICT = "PREDICT";
+
+            // 強化学習Python呼び出し用定数　最強モデルの次の一手予測実行
+            public const string ZERO_CALL_PREDICT_S = "S_PREDICT";
+
+            // 強化学習Python呼び出し用定数　セルフプレイモデルの次の一手予測実行
+            public const string ZERO_CALL_PREDICT_P = "predictP";
+
+            // 強化学習Python呼び出し用定数　セルフプレイモデルの勝率予測実行
+            public const string ZERO_CALL_PREDICT_V = "predictV";
+
+            // 強化学習Python呼び出し用定数　最強モデルの次の一手予測実行
+            public const string ZERO_CALL_PREDICT_SP = "S_predictP";
+
+            // 強化学習Python呼び出し用定数　最強モデルの勝率予測実行
+            public const string ZERO_CALL_PREDICT_SV = "S_predictV";
+
+            // 強化学習Python呼び出し用定数　最強モデルをセルフプレイモデルで上書きする
+            public const string ZERO_CALL_UPDATE_MODEL = "UPDATE_MODEL";
+
+            // 強化学習Python呼び出し用定数　セルフプレイモデルを最強モデルで上書きする(学習前に戻す)
+            public const string ZERO_CALL_DOWNGRADE_MODEL = "DOWNGRADE_MODEL";
+
+            // 強化学習Python呼び出し用定数　最強モデルを保存する
+            public const string ZERO_CALL_SAVE_MODEL = "SAVE_MODEL";
+
+            // 強化学習Python返答用定数　Python起動
+            public const string ZERO_RECEIVE_EXE_START = "EXE START";
+
+            // 強化学習Python返答用定数　パラメータ更新完了
+            public const string ZERO_RECEIVE_LEARNING_END = "LEARNING END";
+
+            // 強化学習Python返答用定数　最強モデルの更新完了
+            public const string ZERO_RECEIVE_UPDATE_MODEL_END = "UPDATE_MODEL END";
+
+            // 強化学習Python返答用定数　セルフプレイモデルの巻き戻し更新完了
+            public const string ZERO_RECEIVE_DOWNGRADE_MODEL_END = "DOWNGRADE_MODEL END";
+
+            // 強化学習Python返答用定数　最強モデルの保存完了
+            public const string ZERO_RECEIVE_SAVE_MODEL_END = "SAVE_MODEL END";
+
+            // 強化学習　MTCS温度パラメータ
+            public const int C_PUCT = 5;
+
+            public MainModel(ViewModel viewModel)
+            {
+                _fieldModel.ResetField(viewModel);
+            }
+
+            /// <summary>
+            /// 強化学習のメイン処理
+            /// </summary>
+            async public void ReinforcementLearningProc(ViewModel viewModel, StreamReader reader, StreamWriter writer)
+            {
+                await ReinforcementLearningAsync(viewModel, reader, writer);
+            }
+
+            Task ReinforcementLearningAsync(ViewModel viewModel, StreamReader reader, StreamWriter writer)
+            {
+                return Task.Run(() =>
+                {
+                    // 全体ループ 論文では490万回セルフプレイする
+                    int wGames = 1; // セルフプレイした回数
+                    int wUpdates = 0; // パラメータ更新した回数
+
+                    // メイン処理
+                    while (wGames < ZERO_GAME_MAX)
+                    {
+
+                        // セルフプレイ部
+                        for (int i = 0; i < ZERO_SELF_PLAY; ++i)
+                        {
+                            Console.WriteLine("トータルセルフプレイ：" + wGames + "回目");
+                            viewModel.InfoText3 = "セルフプレイ中" + " トータルセルフプレイ:" + wGames;
+
+                            // 盤面初期化
+                            Reset(viewModel);
+
+                            // 1回セルフプレイする
+                            SelfPlayProc(viewModel, reader, writer);
+
+                            ++wGames;
+                        }
+                        // パラメータ更新部
+                        viewModel.InfoText3 = "パラメータ更新中" + " トータルセルフプレイ:" + wGames;
+                        //ParameterUpdate(MEMORY_DIR, reader, writer);
+                        ++wUpdates;
+
+                        if (wUpdates >= ZERP_UPDATE_THRESHOLD)
+                        {
+                            wUpdates = 0;
+                            viewModel.InfoText3 = "評価対戦中" + " トータルセルフプレイ:" + wGames;
+                            // 新パラメータ評価部
+                            int wWinCount = 0;
+                            for (int i = 0; i < ZERO_EVALUATIONS; ++i)
+                            {
+                                // 評価対戦する
+                                wWinCount += EvaluationProc(viewModel, i, reader, writer);
+                            }
+
+                            double wRato = (double)wWinCount / ZERO_EVALUATIONS;
+                            if (wRato > ZERO_EVALUATION_RATO)
+                            {
+                                // 最強モデルを更新する
+                                ModelUpdate(reader, writer);
+                            }
+                            else
+                            {
+                                // セルフプレイモデルを元に戻す
+                                ModelDowngrade(reader, writer);
+                            }
+                        }
+                    }
+                    viewModel.InfoText3 = "強化学習終了" + " トータルセルフプレイ:" + wGames;
+                    SaveModel(reader, writer);
+                });
+            }
+
+
+            public void Reset(ViewModel viewModel)
+            {
+                //盤面初期化
+                _fieldModel.ResetField(viewModel);
+            }
+
+            public void SelfPlayProc(ViewModel viewModel, StreamReader reader, StreamWriter writer)
+            {
+                _reader = reader;
+                _writer = writer;
+
+                //プレイヤー作成
+                //SetPlayerModel(viewModel);
+
+                //盤面初期化
+                Reset(viewModel);
+
+                //メモリー初期化
+                viewModel._memory = new Memory();
+
+                //対戦開始
+                while (true)
+                {
+                    // ポリシーを引き継ぐ必要はないので初期化
+                    viewModel._memory._policies = new double[65];
+
+                    //石を置く
+                    Select(viewModel);
+
+                    //メモリー保持
+                    _memories.Add(ReversiUtil.DeepClone(viewModel._memory));
+
+                    //判定
+                    if (ReversiUtil.IsFinishGame(viewModel, _IsPassB, _IsPassW))
+                    {
+                        break;
+                    }
+
+                    if (viewModel.IsSlowly)
+                    {
+                        System.Threading.Thread.Sleep(100);
+                    }
+                }
+
+                //対戦終了
+                viewModel.InfoText1 = "ゲーム終了";
+            }
+        }
+        private void Select(ViewModel viewModel)
+        {
+            CellPoint wCellPoint = new CellPoint(0, "A");
+            if (_reversiFiledModel.TurnUser == UserType.BLACK)
+            {
+                _IsPassB = false;
+                viewModel._memory.SetFieldInfo(UserType.BLACK, viewModel.ReversiFiled);
+                wCellPoint = _player1.SelectPoint(UserType.BLACK, viewModel.ReversiFiled, viewModel._memory);
+            }
+            else
+            {
+                _IsPassW = false;
+                viewModel._memory.SetFieldInfo(UserType.WHITE, viewModel.ReversiFiled);
+                wCellPoint = _player2.SelectPoint(UserType.WHITE, viewModel.ReversiFiled, viewModel._memory);
+            }
+
+            if (wCellPoint != null)
+            {
+                _reversiFiledModel.exec(wCellPoint.ROW, wCellPoint.COL, viewModel);
+            }
+            else
+            {
+                //viewModel._memory._policies.Add(64, 1.0);
+                viewModel._memory._policies[64] = 1.0;
+                Pass(viewModel);
+            }
+        }
+    }
+}
+
+
+
+///
+///XAML
+///
+/*
+ * <UserControl x:Class="UserControl.Monitor.Monitor"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
+             xmlns:local="clr-namespace:UserControl.Monitor"
+             mc:Ignorable="d" Width="600.824" Height="600.471">
+    <Grid>
+        <DataGrid 
+            Margin="10,0,0,65" 
+            x:Name="filed"
+            HorizontalScrollBarVisibility="Disabled"
+            VerticalScrollBarVisibility="Disabled"
+            CanUserResizeRows="False"
+            IsReadOnly="True"
+            VerticalAlignment="Bottom"
+            HorizontalAlignment="Left"
+            CanUserReorderColumns="False"
+            CanUserSortColumns="False"
+            AutoGeneratingColumn="reversi_filed_AutoGeneratingColumn"
+            HeadersVisibility="All"
+            Width="450"
+            Height="440" 
+            MinHeight="380"
+            FontSize="25" 
+            ColumnWidth="50"
+            ItemsSource="{Binding GridField}"
+            MouseDoubleClick="reversi_filed_MouseDoubleClick">
+            <DataGrid.Resources>
+                <!-- 選択中セルのテキスト色（フォーカスがあるとき） -->
+                <SolidColorBrush x:Key="{x:Static SystemColors.HighlightTextBrushKey}"
+                    Color="Black" />
+                <!-- 選択中セルの塗りつぶし色（フォーカスがあるとき） -->
+                <SolidColorBrush x:Key="{x:Static SystemColors.HighlightBrushKey}"
+                    Color="White" />
+            </DataGrid.Resources>
+            <DataGrid.RowHeaderStyle>
+                <Style TargetType="{x:Type DataGridRowHeader}">
+                    <Setter Property="Content" Value="{Binding INDEX}" />
+                </Style>
+            </DataGrid.RowHeaderStyle>
+
+            <DataGrid.ColumnHeaderStyle>
+                <Style TargetType="DataGridColumnHeader">
+                    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+                </Style>
+            </DataGrid.ColumnHeaderStyle>
+        </DataGrid>
+        <Button x:Name="button1" Content="Step1" HorizontalAlignment="Left" Margin="193,3,0,0" VerticalAlignment="Top" Width="75" Click="button1_Click"/>
+        <Button x:Name="button2" Content="Step2" HorizontalAlignment="Left" Margin="273,0,0,0" VerticalAlignment="Top" Width="75" Click="button2_Click"/>
+        <Label x:Name="info_label1" Content="{Binding InfoText1}" HorizontalAlignment="Left" Height="25" Margin="10,10,0,0" VerticalAlignment="Top" Width="196"/>
+        <Label x:Name="info_label2" Content="{Binding InfoText2}" HorizontalAlignment="Left" Margin="130,64,0,0" VerticalAlignment="Top" Width="76" Height="26"/>
+        <Label x:Name="info_label3" Content="{Binding InfoText3}" HorizontalAlignment="Left" Height="24" Margin="260,11,-61,0" VerticalAlignment="Top" Width="200"/>
+
+    </Grid>
+</UserControl>
+*/
+
+
+///
+///
+///
+/*
+ * 
 DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
+TEMP_WEIGHTS_FILE_NAME = DIRECTORY_NAME + 'temp_model.h5'
+
 MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
+TEMP_MODEL_FILE_NAME = DIRECTORY_NAME + 'temp_model.h5'
 
+STRINGEST_MODEL_FILE = 'strongest_weights.hdf5'
 
-# coding: shift-JIS
+MODEL_IMAGE_FILE_NAME = DIRECTORY_NAME + 'modelImage.svg'
 
-from keras.models import Sequential
-from keras.layers import Dense, Activation, Flatten
-from keras.optimizers import Adam, RMSprop
-from collections import deque
-from keras import backend as K
+TIMER_FILE_NAME = DIRECTORY_NAME + 'PythonTimer.csv'
 
-class DQN:
-    def __init__(self):
-        self.memory = deque(maxlen=100000) 
-        self.epsilon = 1.0
-        self.e_decay = 0.9999 # epsilon decay rate
-        self.e_min = 0.01 # minimum rate of epsilon
-        model = Sequential()
-        #model.add(Dense(128, input_shape=(2, 8,15,5), activation='relu'))
-        model.add(Dense(64, input_shape=(2,4), activation='relu'))
-        model.add(Flatten())
-        model.add(Dense(64, activation='relu'))
-        model.add(Dense(64, activation='relu'))
-        model.add(Dense(1, activation='linear'))
-        model.compile(loss="mse", optimizer=Adam(lr=0.0001))
-        self.model = model
-        self.model.summary()
-#In [104]
-    # model for neural network(import MAZE)
-    def build_model(self):
-        model = Sequential()
-        model.add(Dense(128, input_shape=(2,4), activation='tanh'))
-        model.add(Flatten())
-        model.add(Dense(128, activation='tanh'))
-        model.add(Dense(128, activation='tanh'))
-        model.add(Dense(1, activation='linear'))
-        model.compile(loss="mse", optimizer=RMSprop(lr=self.learning_rate))
+# アプリからの受信
+RECEIVE_LEARNING = 'LEARNING'
+RECEIVE_PREDICT = 'PREDICT'
+RECEIVE_PREDICT_P = 'predictP'
+RECEIVE_PREDICT_V = 'predictV'
+RECEIVE_STRONGEST_PREDICT = 'S_PREDICT'
+RECEIVE_STRONGEST_PREDICT_P = 'S_predictP'
+RECEIVE_STRONGEST_PREDICT_V = 'S_predictV'
+RECEIVE_UPDATE_MODEL = 'UPDATE_MODEL'
+RECEIVE_DOWNGRADE_MODEL = 'DOWNGRADE_MODEL'
+RECEIVE_SAVE_MODEL = 'SAVE_MODEL'
 
-        early_stopping = EarlyStopping(monitor = 'val_loss', patience = 3, verbose = 1)
-        model_checpoint = ModelCheckpoint(
-                            filepath = MODEL_FILE_NAME,
-                            monitor = 'val_loss',
-                            verbose = 0,
-                            save_best_only = True,
-                            save_weights_only = False,
-                            mode = 'auto')
+# アプリへの返信
+START_EXE = 'EXE START'
+END_LEARN = 'LEARNING END'
+END_UPDATE_MODEL = 'UPDATE_MODEL END'
+END_DOWNGRADE_MODEL = 'DOWNGRADE_MODEL END'
+END_SAVE_MODEL = 'SAVE_MODEL END'
 
-        return model
+# 過去最強ネットワーク
+strongestDualNet = DualNet()
+# 対戦用ネットワーク
+selfPlayDualNet = DualNet()
 
-    def choice_action(self, state, actionable):
-        if self.epsilon >= random.random():
-            return random.choice(actionable)
-        else:
-            return self.choice_best_action(state, actionable)
+#既存モデルがあれば読み込む
+if(os.path.exists(MODEL_FILE_NAME)):
+    strongestDualNet.loadModel(MODEL_FILE_NAME)
+    selfPlayDualNet.loadModel(MODEL_FILE_NAME)
+    print('LOAD FIRST MODEL',flush=True)
 
-    def choice_best_action_old(self, state, actionables):
-        best_actions = []
-        max_action_value = -999
-        for actionable in actionables:
-            action_value = self.model.predict(np.array([[state, actionable]]))     
+# C#へPythonの立ち上がりを知らせる
+print(START_EXE,flush=True)
 
-            if action_value > max_action_value:
-                best_actions = [actionable,]
-                max_action_value = action_value
-            elif action_value == max_action_value:
-                best_actions.append(actionable)
-        return random.choice(best_actions)
+# 推論時間出力用文字列　学習開始時に、ファイル出力する
+timerStr = ''
 
+# アプリ()からの入力を受け付ける
+while(True):
+    inputList = get_input()
 
-    def choice_best_action(self, state, actionables):
-        best_actions = []
-        max_action_value = -999
-        state_tmp = self.removeInvalidStateForTrain(state)
-        for actionable in actionables:
-            action_tmp = self.removeInvalidStateForTrain(actionable)
-            action_value = self.model.predict(np.array([[state_tmp, action_tmp]]))
-            if action_value > max_action_value:
-                best_actions = [actionable,]
-                max_action_value = action_value
-            elif action_value == max_action_value:
-                best_actions.append(actionable)
-        return random.choice(best_actions)
+    if(inputList[0] == RECEIVE_LEARNING):
+        #学習
+        output_time(timerStr)
+        timerStr = ''
 
-    def removeInvalidStateForTrain(self,state):
-        if len(state) == 5:
-            tmpState = np.array(state)
-            tmpState.pop(-1)
-            return tmpState
+        selfPlayDualNet.learn(inputList[1],inputList[2],inputList[3], MODEL_FILE_NAME)
+        print('dummy',flush=True)
+        print(END_LEARN,flush=True)
 
-        validData = []#np.array(state[2:])
-        validData.extend(state[2:])
-        #'numpy.ndarray' object has no attribute 'pop'
-        validData.pop(-1)
+    elif(inputList[0] == RECEIVE_PREDICT):
+        # 推論
+        t1 = time.time()
+        results = selfPlayDualNet.predict(inputList)
+        t2 = time.time()
 
-        return validData
+        elapsed_time = t2-t1
+        timerStr += (format(elapsed_time) + ',')
 
-    def remember_memory(self, state, action, reward, next_state, next_movables, is_completed):
-        self.memory.append((state, action, reward, next_state, next_movables, is_completed))
+        selfPlayDualNet.return_results(results)
 
-    def replay_experience(self, batch_size):
-        batch_size = min(batch_size, len(self.memory))
-        minibatch = random.sample(self.memory, batch_size)
-        Xarr = []
-        Yarr = []
-        for i in range(batch_size):
-            # state(1,5) , next_state(1,5), reward(1,1), next_actionables(5?,0~4) or (0~4,5?), is_completed(1)
-            state, action, reward, next_state, next_movables, is_completed = minibatch[i]
+    elif(inputList[0] == RECEIVE_SAVE_MODEL):
+        tdatetime = dt.now()
+        tstr = tdatetime.strftime('%Y%m%d%H%M%S')
+        name = DIRECTORY_NAME + tstr + STRINGEST_MODEL_FILE
+        strongestDualNet.saveModel(name)
 
-            state = self.removeInvalidStateForTrain(state)
+        print('dummy',flush=True)
+        print(END_SAVE_MODEL,flush=True)
+    else:
+        print('call:'+inputList[0] ,flush=True)
 
-            action = self.removeInvalidStateForTrain(action)
-
-            next_state = self.removeInvalidStateForTrain(next_state)
-
-            input_action = [state, action]
-            if is_completed:
-                target = reward
-            else:
-                next_rewards = []
-
-                for ii in next_movables:
-                    ii = self.removeInvalidStateForTrain(ii)
-                    
-                    np_next_s_a = np.array([[next_state,ii]])
-                    next_rewards.append(self.model.predict(np_next_s_a))
-                # target(X,1)
-                target = reward + 0.9 * np.amax(np.array(next_rewards))
-
-            #X(batch_size, 5,5)
-            Xarr.append(input_action)
-
-            #Y(batch_size,1,5)
-            Yarr.append(target)
-
-        np_Y = np.array([Yarr]).T
-        #Error when checking input: expected dense_1_input to have 3 dimensions, but got array with shape (32, 2)
-        ab = np.array(Xarr)
-
-        self.model.fit([Xarr], np_Y, epochs=1, verbose=1)
-        if self.epsilon > 0.01:
-            self.epsilon *= 0.9999
-
-    def unison_shuffled_copies3(a, b, c):
-        p = np.random.permutation(len(a))
-        return a[p], b[p], c[p]
-
-
-#start
-dqn = DQN()
-
-episodes = 500
-
-times = 50
-
-env = bias()
-
-# e = epi
-for e in range(episodes):
-    # 初期状態リスト（バラバラになっている状態）を設定
-    env.reset()
-    # ここで環境から状態を1つ取得(つまり初期状態)
-    state = env.get_state()
-    #env.display()
-    
-    score = 0
-    # time = step
-    for time in range(times):
-        # 行動可能を調べてセット
-        # ここで可能のみしか抽出されないからrewardでは判定の必要がない？
-        # movables = [[6, 9, array([0.55, 0.57, 0...52, 0.6 ])], [7, 10, array([0.56, 0.54, 0...52, 0.57])], [7, 8, array([0.56, 0.55, 0...52, 0.58])]]
-        movables = env.get_actions(state)
-        action = dqn.choice_action(state, movables)
-        #next_state = dqn.choice_action(state, movables)
-        is_completed = env.is_completed()
-        reward = env.get_reward()
-        score = score + reward
-        #next_state、つまりactionがおかしいときがある。
-        next_state = action
-        env.set_state(next_state)
-        next_movables = env.get_actions(next_state)
-        dqn.remember_memory(state, action, reward, next_state, next_movables, is_completed)
-        if is_completed or time == (times - 1):
-            #print("")
-            if e % 10 == 0:
-                print("episode: {}, score: {}, time {}".format(e, score, time))
-            break
-        state = next_state
-        #env.show()
-
-    dqn.replay_experience(32)
-
-
-print("train complete!")
-
-    #検証
-def test_sequence():
-    movables = env.get_actions(stateT)
-    stateT = env.get_state()
-    next_stateT = dqn.choice_best_action(stateT, movables)
-    env.set_state(next_stateT)
-    env.display()
-
-
-for _ in range(5):
-    print("")
-    print("")
-    env.reset()
-    #env.display()
-    stateT = env.get_state()
-    steps = 0
-    scoreT = 0
-    env.display()
-    for _ in range(100):
-        movables = env.get_actions(stateT)
-        stateT = env.get_state()
-        action = dqn.choice_best_action(stateT, movables)
-        reward = env.get_reward()
-        scoreT = scoreT + reward
-        env.set_state(action)
-        stateT = action
-        print("current X: {0} \t Y: {1}\n".format(stateT[0], stateT[1]))
-        #print("current step: {0} \t score: {1}\n".format(steps, scoreT))
-        #env.display()
-        #test_sequence()
-        if env.is_completed():
-            print("goal!")
-            break
+        */
