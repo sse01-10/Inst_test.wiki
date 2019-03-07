@@ -26,6 +26,15 @@ import random
 import numpy as np
 import matplotlib.pyplot as plt
 
+# coding : utf-8
+
+from PIL import Image
+import os
+import sys
+import random
+import numpy as np
+import matplotlib.pyplot as plt
+
 class bias(object):
     def __init__(self):
         self.width = 15
@@ -66,7 +75,7 @@ class bias(object):
         #平均化前、角度90（変更）
                                                                             #npx220
                                                                                                                                                 #=
-                                                                                                                                                #np.loadtxt('MNIST\\20190220_train.csv',delimiter=",")
+                                                                                                                                                                                                                    #np.loadtxt('MNIST\\20190220_train.csv',delimiter=",")
 
         npx = []
         #npx.extend(npx212)
@@ -244,7 +253,6 @@ class bias(object):
             next_action_state = []
             next_action_state.extend([state[0] + 1,state[1]])
             next_action_state.extend(self.maze_current[state[0] + 1,state[1]])
-            next_action_state.extend(0 - state[0])
             next_action_states.append(next_action_state)
             next_action_num.append(0)
 
@@ -253,27 +261,28 @@ class bias(object):
             next_action_state.extend([state[0] - 1,state[1]])
             next_action_state.extend(self.maze_current[state[0] - 1,state[1]])
             next_action_states.append(next_action_state)
-            next_action_num.extend(1)
+            next_action_num.append(1)
+            #next_action_num[)
 
         if state[1] + 1 < self.height:
             next_action_state = []
             next_action_state.extend([state[0],state[1] + 1])
             next_action_state.extend(self.maze_current[state[0],state[1] + 1])
             next_action_states.append(next_action_state)
-            next_action_num.extend(2)
+            next_action_num.append(2)
 
         if state[1] - 1 >= 0:
             next_action_state = []
             next_action_state.extend([state[0],state[1] - 1])
             next_action_state.extend(self.maze_current[state[0],state[1] - 1])
             next_action_states.append(next_action_state)
-            next_action_num.extend(3)
+            next_action_num.append(3)
 
         return next_action_states,next_action_num
 
     def updateStateDiff(self):
         #self.oldState = self.currentState
-        tmpState = self.cucurrentState
+        tmpState = self.currentState
         for i in range(0,self.additionalChannel,1):
             self.currentState[self.channel + 1 + i] = self.currentState[i + 2] - self.oldState[i + 2]
 
@@ -308,7 +317,8 @@ DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
 MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
 
 
-# coding: shift-JIS
+# coding: shift-JI
+import tensorflow as tf
 from keras.models import Sequential
 from keras.layers import Dense, Activation, Flatten
 from keras.optimizers import Adam, RMSprop
@@ -319,7 +329,8 @@ from keras import metrics
 
 
 # [1]損失関数の定義
-# 損失関数にhuber関数を使用します 参考https://github.com/jaara/AI-blog/blob/master/CartPole-DQN.py
+# 損失関数にhuber関数を使用します
+# 参考https://github.com/jaara/AI-blog/blob/master/CartPole-DQN.py
 def huberloss(y_true, y_pred):
     err = y_true - y_pred
     cond = K.abs(err) < 1.0
@@ -339,20 +350,23 @@ class DQN:
 
         model = Sequential()
         model.add(Dense(hidden_size, input_dim=state_size, activation='relu'))
-        model.add(Flatten())
+        #model.add(Flatten())
         model.add(Dense(hidden_size, activation='relu'))
         model.add(Dense(hidden_size, activation='relu'))
-        model.add(Dense(action_size, activation='linear'))
-        optimizer = Adam(lr=learning_rate)
+        model.add(Dense(4, activation='linear'))
+        self.optimizer = Adam(lr=learning_rate)
         # model.compile(loss='mse', optimizer=self.optimizer)
         model.compile(loss=huberloss, optimizer=self.optimizer)
-        #model.compile(loss="mse", optimizer=RMSprop(lr=0.001), metrics=[metrics.categorical_crossentropy, metrics.mae, metrics.categorical_accuracy])
+        #model.compile(loss="mse", optimizer=RMSprop(lr=0.001),
+        #metrics=[metrics.categorical_crossentropy, metrics.mae,
+        #metrics.categorical_accuracy])
         self.model = model
-        #self.early_stopping = EarlyStopping(monitor = 'val_loss', patience = 3, verbose = 1)
+        #self.early_stopping = EarlyStopping(monitor = 'val_loss', patience =
+        #3, verbose = 1)
         self.model.summary()
 
-    def choice_action(self, state, movables_number):
-        self.epsilon = self.e_min + self.e_decay / (1.0+episode)
+    def choice_action(self, episode, state, movables_number):
+        self.epsilon = self.e_min + self.e_decay / (1.0 + episode)
         if self.epsilon >= np.random.uniform(0, 1):    
             return random.choice(movables_number)
 
@@ -364,13 +378,17 @@ class DQN:
         best_actions_num = []
         max_action_value = -999
 
-        reshaped_state = reshapeAndScaleForTain(state)
-        predicted_act_vals = self.model.predict(state)
-        
+        reshaped_state = self.reshapeAndScaleForTain(state)
+        predicted_act_vals = self.model.predict(np.reshape(reshaped_state,(1,6)))
+        #もでrの出力がなんか逆、、、、
+        predicted_act_vals = np.extend_all(predicted_act_vals)
         # 最大値探索の時にmovablesに入っていない要素は0にしたいから。
         predicted_movables_act = np.zeros(4)
 
         for number in movables_number:
+            #←array([0., 0., 0., 0.])
+            #→array([[ 0.        ,  0.        , -0.00715196,  0.        ]],
+                    #dtype=float32)
             predicted_movables_act[number] = predicted_act_vals[number]
 
         #選択可能なものの中で最大値探索
@@ -386,12 +404,37 @@ class DQN:
         #同じ価値が複数含まれる可能性がある & 毎回同じ値を選択しないようにするため。
         return random.choice(best_actions_num)
 
+    def scalling_frex(self,target,step,num):
+        scaledData = []
+        i = 0.0
+        currentStep = 0.00
+        index = 0
+
+        for i in target:
+            currentStep = 0.00
+            #print("current=")
+            #print(i)
+
+            while True:
+                #量子化誤差があるため、指定桁数より大きめでクロップする
+                if i <= round(currentStep,num + 2):
+                    scaledData.append(round(currentStep, num))
+                    break
+
+                currentStep += step
+        
+            #print("scaled=")
+            #print(scaledData[index])
+            index += 1
+        
+        return scaledData
+
     def reshapeAndScaleForTain(self,state):
         validData = []
         validData.extend(state[8:])
 
         #スケールする
-        validData = Scalling_frex(validData,0.1,1)
+        validData = self.scalling_frex(validData,0.1,1)
 
         return validData
 
@@ -405,12 +448,13 @@ class DQN:
         inputs = np.zeros((batch_size,6))
         targets = np.zeros((batch_size, 4))
         minibatch = random.sample(self.memory, batch_size)
-
+    
         for i in range(batch_size):
             state, action_number, reward, next_state, next_state_movables, is_completed = minibatch[i]
             state = self.reshapeAndScaleForTain(state)
-            inputs[i:i+1] = state
+            inputs[i:i + 1] = state
             target = reward
+            max_action_value = -9999
             
             if is_completed:
                 target = reward
@@ -418,30 +462,32 @@ class DQN:
                 next_rewards = []
                 best_actions = []
                 next_state = self.reshapeAndScaleForTain(next_state)
-                retmainQs = self.model.predict(next_state)
+                retmainQs = self.model.predict(np.reshape(next_state,(1,6)))
+                #retmainQs.flatten()
                 #argmaxなので添え字が返ってくる (最初に見つかったMAXなので注意)
                 #next_action_num = np.argmax(retmainQs)
 
                 #最大値探索
                 i = 0
                 for retmainQ in retmainQs:
-                    if retmainQ > max_action_value:
-                        best_actions_num = [i,]
-                        max_action_value = retmainQ
-                    elif retmainQ == max_action_value:
-                        best_actions_num.append(i)
-                    i += 1
-
+                    for Q in retmainQ:
+                        if Q > max_action_value:
+                            best_actions_num = [i,]
+                            max_action_value = Q
+                        elif Q == max_action_value:
+                            best_actions_num.append(i)
+                        i += 1
+                    break
                 #同じ価値が複数含まれる可能性がある & 毎回同じ値を選択しないようにするため。
                 next_action_num = random.choice(best_actions_num)
 
-                target = reward + self.alpha * self.model.predict(next_state)[0][next_action_num]
+                target = reward + self.alpha * self.model.predict(np.reshape(next_state,(1,6)))[0][next_action_num]
 
-            targets[i] = self.model.predict(state)
+            targets[i] = self.model.predict(np.reshape(state,(1,6)))
             targets[i][action_number] = target
 
         #outは無効値が0になっている。
-        self.model.fit(inputs, targets, epochs=1, verbose=0, callbacks = [self.early_stopping])
+        self.model.fit(inputs, targets, epochs=1, verbose=0) #callbacks = [self.early_stopping])
         
         #減衰はもともとここにあった
         #if self.epsilon > self.e_min:
@@ -453,33 +499,10 @@ class DQN:
         return a[p], b[p], c[p]
 
 
-    def Scalling_frex(target,step,num):
-        scaledData = []
-        i = 0.0
-        currentStep = 0.00
-        index = 0
-
-        for i in target:
-            currentStep = 0.00
-            print("current=")
-            print(i)
-
-            while True:
-                #量子化誤差があるため、指定桁数より大きめでクロップする
-                if i <= round(currentStep,num + 2):
-                    scaledData.append(round(currentStep, num))
-                    break
-
-                currentStep += step
-        
-            print("scaled=")
-            print(scaledData[index])
-            index += 1
-        
-        return scaledData
 
 
-def train(self,env,dqn):
+
+def trainA(self,env,dqn):
     for e in range(episodes):
         env.reset()
         state = env.get_state()
@@ -492,7 +515,7 @@ def train(self,env,dqn):
             state = env.updateStateDiff()
 
             movables_state, movables_num = env.get_enable_actions(state)
-            action_number = dqn.choice_action_num(state, movables_num)
+            action_number = dqn.choice_action_num(e,state, movables_num)
             #next_stateのみ更新
             next_state = env.action(state, action_number)
 
@@ -549,7 +572,41 @@ dqn = DQN()
 env = bias()
 print("train start")
 
-train(env,dqn)
+#trainA(env,dqn)
+if True:
+    for e in range(episodes):
+        env.reset()
+        state = env.get_state()
+
+        #閾値決めもここでやってる
+        env.display()
+
+        score = 0
+        for time in range(times):
+            state = env.updateStateDiff()
+
+            movables_state, movables_num = env.get_enable_actions(state)
+            action_number = dqn.choice_action(e,state, movables_num)
+            #next_stateのみ更新
+            next_state = env.action(state, action_number)
+
+            #sweep range チェックしてない
+
+            is_completed = env.is_completed()
+            reward = env.get_reward()
+            score = score + reward
+            #next_state = action
+            #env.set_state(next_state)
+            next_state_movables, nexnext_movables_num = env.get_enable_actions(next_state)
+            dqn.remember_memory(state, action_number, reward, next_state, next_state_movables, is_completed)
+            if is_completed or time == (times - 1):
+                #print("")
+                if e % 100 == 0:
+                    print("episode: {}, score: {}, time {}".format(e, score, time))
+                break
+            state = next_state
+
+        dqn.replay_experience(32)
 
 print("train complete!")
 print("test start")
