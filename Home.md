@@ -19,6 +19,7 @@ sub<br>
 　instrument<br>
 
 
+
 from PIL import Image
 import os
 import sys
@@ -207,74 +208,35 @@ class bias(object):
         else: 
             return None 
 
-    def get_enable_actions_old(self, state):
-        if self.checkOverRange(state) == True:
-            return None
-        
-        next_action_states = []
-        next_action_num = []
-        if state[0] + 1 < self.width:
-            next_action_state = []
-            next_action_state.extend([state[0] + 1,state[1]])
-            next_action_state.extend(self.maze_current[state[0] + 1,state[1]])
-            next_action_state.extend(0 - state[0])
-            next_action_states.append(next_action_state)
-            next_action_num.append(0)
-
-        if state[0] - 1 >= 0:
-            next_action_state = []
-            next_action_state.extend([state[0] - 1,state[1]])
-            next_action_state.extend(self.maze_current[state[0] - 1,state[1]])
-            next_action_states.append(next_action_state)
-            next_action_num.extend(1)
-
-        if state[1] + 1 < self.height:
-            next_action_state = []
-            next_action_state.extend([state[0],state[1] + 1])
-            next_action_state.extend(self.maze_current[state[0],state[1] + 1])
-            next_action_states.append(next_action_state)
-            next_action_num.extend(2)
-
-        if state[1] - 1 >= 0:
-            next_action_state = []
-            next_action_state.extend([state[0],state[1] - 1])
-            next_action_state.extend(self.maze_current[state[0],state[1] - 1])
-            next_action_states.append(next_action_state)
-            next_action_num.extend(3)
-
-        return next_action_states,next_action_num
-
-
     def get_enable_actions(self, state):
         
         next_action_states = []
         next_action_num = []
-        if state[0] + 1 < self.width:
+        if state[0] + 1 < self.width and state[0] + 1 >= 0  and state[1] < self.height and state[1] >= 0:
             next_action_state = []
-            next_action_state.extend([state[0] + 1,state[1]])
-            next_action_state.extend(self.maze_current[state[0] + 1,state[1]])
+            next_action_state.extend((state[0] + 1,state[1]))
+            next_action_state.extend(self.maze_current[int(state[0]+1),int(state[1])])
             next_action_states.append(next_action_state)
             next_action_num.append(0)
 
-        if state[0] - 1 >= 0:
+        if state[0] - 1 >= 0 and state[0] - 1 < self.width and state[1] < self.height and state[1] >= 0:
             next_action_state = []
-            next_action_state.extend([state[0] - 1,state[1]])
-            next_action_state.extend(self.maze_current[state[0] - 1,state[1]])
+            next_action_state.extend((state[0] - 1,state[1]))
+            next_action_state.extend(self.maze_current[int(state[0]-1),int(state[1])])
             next_action_states.append(next_action_state)
             next_action_num.append(1)
-            #next_action_num[)
 
-        if state[1] + 1 < self.height:
+        if state[1] + 1 < self.height and state[1] + 1 >= 0 and state[0] < self.width and state[0] >= 0:
             next_action_state = []
-            next_action_state.extend([state[0],state[1] + 1])
-            next_action_state.extend(self.maze_current[state[0],state[1] + 1])
+            next_action_state.extend((state[0] ,state[1]+1))
+            next_action_state.extend(self.maze_current[int(state[0]),int(state[1]+1)])
             next_action_states.append(next_action_state)
             next_action_num.append(2)
 
-        if state[1] - 1 >= 0:
+        if state[1] - 1 >= 0 and state[1] - 1 < self.height and state[0] < self.width and state[0] >= 0:
             next_action_state = []
-            next_action_state.extend([state[0],state[1] - 1])
-            next_action_state.extend(self.maze_current[state[0],state[1] - 1])
+            next_action_state.extend((state[0] ,state[1]-1))
+            next_action_state.extend(self.maze_current[int(state[0]),int(state[1]-1)])
             next_action_states.append(next_action_state)
             next_action_num.append(3)
 
@@ -308,8 +270,6 @@ class bias(object):
 
         #dummy = self.checkOverRange(next_state)
         return next_state
-
-
 
 
 
@@ -382,14 +342,16 @@ class DQN:
         predicted_act_vals = self.model.predict(np.reshape(reshaped_state,(1,6)))
         #もでrの出力がなんか逆、、、、
         predicted_act_vals = np.extend_all(predicted_act_vals)
-        # 最大値探索の時にmovablesに入っていない要素は0にしたいから。
-        predicted_movables_act = np.zeros(4)
+        
+        # 最大値探索の時にmovablesに入っていない要素は範囲を超えてしまっている。
+        # 選ばせないようにしたいから。
+        predicted_movables_act = [max_action_value,max_action_value,max_action_value,max_action_value]
 
         for number in movables_number:
             #←array([0., 0., 0., 0.])
             #→array([[ 0.        ,  0.        , -0.00715196,  0.        ]],
                     #dtype=float32)
-            predicted_movables_act[number] = predicted_act_vals[number]
+            predicted_movables_act[number] = self.loopListToSinglendArray(predicted_act_vals[number],1)
 
         #選択可能なものの中で最大値探索
         i = 0
@@ -431,6 +393,7 @@ class DQN:
 
     def reshapeAndScaleForTain(self,state):
         validData = []
+        #リスト形式
         validData.extend(state[8:])
 
         #スケールする
@@ -498,8 +461,32 @@ class DQN:
         p = np.random.permutation(len(a))
         return a[p], b[p], c[p]
 
+    def ndArrayToList(self, ndState):
+        return ndState.tolist()
 
+    def listTondArray(self, listState):
+        return np.array(listState)
 
+    def loopListToSinglendArray(self, loopList, cnt):
+        #要素数が分かれば処理可能
+        if cnt == 1:
+            #shapeはこういう形式 (3,)
+            return np.reshape(loopList,len(loopList[0]))
+        elif cnt == 2:
+            return np.reshape(loopList,len(loopList[0][0]))
+
+    #listはshapeを見れない。
+    #list 
+    #[[0, 0, 0], [0, 0, 0]]
+    #nd 
+    #[[0 0 0]
+    # [0 0 0]]
+
+    #nd
+    #[[1. 1. 1.]
+    # [1. 1. 1.]]
+    #list
+    #[[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
 
 
 def trainA(self,env,dqn):
@@ -614,3 +601,4 @@ print("test start")
 test(env,dqn)
 
 print("test complete!")
+
