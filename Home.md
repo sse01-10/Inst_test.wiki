@@ -218,6 +218,12 @@ class bias(object):
         for i in range(0,self.additionalChannel,1):
             self.currentState[self.channel + 1 + i] = self.currentState[i + 2] - self.oldState[i + 2]
 
+  # line 219, in updateStateDiff
+ #   self.currentState[self.channel + 1 + i] = self.currentState[i + 2] - self.oldState[i + 2]
+#IndexError: list assignment index out of range
+
+
+
         self.oldState = tmpState
 
         return self.currentState
@@ -237,6 +243,13 @@ class bias(object):
             next_state[1] += 1
         elif action_number == 3:
             next_state[1] -= 1
+
+        #ここで内部ステータスを更新する
+        next_action_state = []
+        next_action_state.extend((next_state[0],next_state[1]))
+        next_action_state.extend(self.maze_current[int(next_state[0]),int(next_state[1])])
+
+        self.currentState = next_action_state;
 
         #dummy = self.checkOverRange(next_state)
         return next_state
@@ -302,6 +315,9 @@ class DQN:
 
         else:
             return self.choice_best_action_number(state,movables_number)
+
+    def choice_random_action(self,movables_number):
+        return random.choice(movables_number)
 
     def choice_best_action_number(self, state,movables_number):
         #0~3までの数値が返ってくる。
@@ -377,6 +393,9 @@ class DQN:
 
 
     def replay_experience(self, batch_size):
+        if len(self.memory < batch_size):
+            return
+
         batch_size = min(batch_size, len(self.memory))
         inputs = np.zeros((batch_size,6))
         targets = np.zeros((batch_size, 4))
@@ -457,15 +476,24 @@ class DQN:
     # [1. 1. 1.]]
     #list
     #[[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+episodes = 500
+times = 200
+
+dqn = DQN()
+env = bias()
 
 
-def trainA(self,env,dqn):
+if True:
     for e in range(episodes):
         env.reset()
         state = env.get_state()
 
         #閾値決めもここでやってる
         env.display()
+
+        movables_state, movables_num = env.get_enable_actions(state)
+        action_number = dqn.choice_random_action(movables_num)        
+        state = env.action(state,action_number)
 
         score = 0
         for time in range(times):
@@ -487,7 +515,7 @@ def trainA(self,env,dqn):
             dqn.remember_memory(state, action_number, reward, next_state, next_state_movables, is_completed)
             if is_completed or time == (times - 1):
                 #print("")
-                if e % 100 == 0:
+                if e % 10 == 0:
                     print("episode: {}, score: {}, time {}".format(e, score, time))
                 break
             state = next_state
@@ -495,11 +523,22 @@ def trainA(self,env,dqn):
         dqn.replay_experience(32)
 
 
-def test(self,env,dqn):
+
+
+#def test(self,env,dqn):
+if True:
     for ii in range(50):
         env.reset()
         state = env.get_state()
         env.display()
+
+        movables_state, movables_num = env.get_enable_actions(state)
+        action_number = dqn.choice_random_action(movables_num)        
+        state = env.action(state,action_number)
+
+        movables_state, movables_num = env.get_enable_actions(state)
+        action_number = dqn.choice_random_action(movables_num)        
+        state = env.action(state,action_number)
 
         score = 0
         for time in range(times):
@@ -518,58 +557,19 @@ def test(self,env,dqn):
 
             if is_completed or time == (times - 1):
                 #print("")
-                if ii % 100 == 0:
+                if ii % 10 == 0:
                     print("episode: {}, score: {}, time {}".format(e, score, time))
                 break
             state = next_state
 
-episodes = 500
-times = 500
-
-dqn = DQN()
-env = bias()
 print("train start")
 
-#trainA(env,dqn)
-if True:
-    for e in range(episodes):
-        env.reset()
-        state = env.get_state()
 
-        #閾値決めもここでやってる
-        env.display()
-
-        score = 0
-        for time in range(times):
-            state = env.updateStateDiff()
-
-            movables_state, movables_num = env.get_enable_actions(state)
-            action_number = dqn.choice_action(e,state, movables_num)
-            #next_stateのみ更新
-            next_state = env.action(state, action_number)
-
-            #sweep range チェックしてない
-
-            is_completed = env.is_completed()
-            reward = env.get_reward()
-            score = score + reward
-            #next_state = action
-            #env.set_state(next_state)
-            next_state_movables, nexnext_movables_num = env.get_enable_actions(next_state)
-            dqn.remember_memory(state, action_number, reward, next_state, next_state_movables, is_completed)
-            if is_completed or time == (times - 1):
-                #print("")
-                if e % 10 == 0:
-                    print("episode: {}, score: {}, time {}".format(e, score, time))
-                break
-            state = next_state
-
-        dqn.replay_experience(32)
 
 print("train complete!")
 print("test start")
 
-self.test(env,dqn)
+#self.test(env,dqn)
 
 print("test complete!")
 
