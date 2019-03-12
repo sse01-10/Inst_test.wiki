@@ -13,7 +13,7 @@ class bias(object):
         self.channel = 6
         self.additionalChannel = 6
         self.index_teacher = 5
-        self.input_dim = self.channel + self.additionalChannel
+        self.input_dim = self.channel + self.additionalChannel + 2
         self.maze_list = []
         self.maze_current = []
         self.test_list = []
@@ -25,12 +25,6 @@ class bias(object):
         self.currentTarget = []
         self.oldState = []
         self.is_overRange = False
-        # データ読み込み
-        #当初の想定データ
-        #npx212 = np.loadtxt('MNIST\\20190212_train.csv',delimiter=",")
-        #npx213 = np.loadtxt('MNIST\\20190213_train.csv',delimiter=",")
-        #npx214 = np.loadtxt('MNIST\\20190214_train.csv',delimiter=",")
-        #npx215 = np.loadtxt('MNIST\\20190215_train.csv',delimiter=",")
         
         #平均化前+正規化
         npx218 = np.loadtxt('v3\\20190218_t.csv',delimiter=",") #緑
@@ -44,15 +38,9 @@ class bias(object):
         
         npx225_test = np.loadtxt('v3\\20190225_t.csv',delimiter=",") #緑
         #平均化前、角度90（変更）
-                                                                            #npx220
-                                                                                                                                                #=
-                                                                                                                                                                                                                    #np.loadtxt('MNIST\\20190220_train.csv',delimiter=",")
 
         npx = []
-        #npx.extend(npx212)
-        #npx.extend(npx213)
-        #npx.extend(npx214)
-        #npx.extend(npx215)
+
         npx.extend(npx218)
         npx.extend(npx219)
         npx.extend(npx220)
@@ -70,8 +58,6 @@ class bias(object):
         self.limit_pos_L_x = 0
         self.limit_pos_H_y = 8
         self.limit_pos_L_y = 0
-
-        self.movable_vec = [[1,0],[-1,0],[0,1],[0,-1]] 
 
     def reset(self,isTest=False):
         if isTest == True:
@@ -138,12 +124,12 @@ class bias(object):
 
 
     def get_reward(self):
-        reward = -0.01
+        reward = 0
+        if self.currentState[self.index_teacher + 1] > self.threshold:
+            reward = 1
 
         if self.is_overRanged:
-            reward = -1000
-        elif self.is_completed():
-            reward = 1000
+            reward = -1
 
         return reward
     
@@ -159,24 +145,6 @@ class bias(object):
 
     def get_state(self):
         return self.currentState
-
-    def get_actions(self, state):
-        movables = []
-        for v in self.movable_vec: 
-            x = state[0] + v[0]
-            y = state[1] + v[1]
-            # 範囲内なら追加
-            if (0 <= x < self.width and 0 <= y < self.height): 
-                #extend?
-                movable = []
-                movable.extend([x,y])
-                movable.extend(self.maze_current[x,y])
-                movables.append(movable)
-              
-        if len(movables) != 0: 
-            return movables 
-        else: 
-            return None 
 
     def get_enable_actions(self, state):
         
@@ -210,19 +178,20 @@ class bias(object):
             next_action_states.append(next_action_state)
             next_action_num.append(3)
 
+        #stopは無条件で追加
+        stop_action_state = []
+        stop_action_state.extend((state[0] ,state[1]))
+        stop_action_state.extend(self.maze_current[int(state[0]),int(state[1])])
+        next_action_states.append(stop_action_state)
+        next_action_num.append(4)
+
         return next_action_states,next_action_num
 
     def updateStateDiff(self):
         #self.oldState = self.currentState
         tmpState = self.currentState
-        for i in range(0,self.additionalChannel,1):
+        for i in range(self.additionalChannel):
             self.currentState[self.channel + 1 + i] = self.currentState[i + 2] - self.oldState[i + 2]
-
-  # line 219, in updateStateDiff
- #   self.currentState[self.channel + 1 + i] = self.currentState[i + 2] - self.oldState[i + 2]
-#IndexError: list assignment index out of range
-
-
 
         self.oldState = tmpState
 
@@ -248,11 +217,22 @@ class bias(object):
         next_action_state = []
         next_action_state.extend((next_state[0],next_state[1]))
         next_action_state.extend(self.maze_current[int(next_state[0]),int(next_state[1])])
+        
+        next_action_state[8] = next_action_state[2] - state[2]
+        next_action_state[9] = next_action_state[3] - state[3]
+        next_action_state[10] = next_action_state[4] - state[4]
+        next_action_state[11] = next_action_state[5] - state[5]
+        next_action_state[12] = next_action_state[6] - state[6]
+        next_action_state[13] = next_action_state[7] - state[7]
 
-        self.currentState = next_action_state;
+        #おかしかったらreshapeする
+        #next_action_state = np.reshape(next_action_state,(1,13))
+
+        self.oldState = self.currentState
+        self.currentState = next_action_state
 
         #dummy = self.checkOverRange(next_state)
-        return next_state
+        return self.currentState
 
 
 
@@ -284,7 +264,7 @@ def huberloss(y_true, y_pred):
 
 class DQN:
 
-    def __init__(self, learning_rate=0.01, state_size=6, action_size=4, hidden_size=64):
+    def __init__(self, learning_rate=0.01, state_size=6, action_size=5, hidden_size=64):
         self.memory = deque(maxlen=100000) 
         self.epsilon = 1.0
         self.e_decay = 0.9999#0.9999 # epsilon decay rate
@@ -296,7 +276,7 @@ class DQN:
         #model.add(Flatten())
         model.add(Dense(hidden_size, activation='relu'))
         model.add(Dense(hidden_size, activation='relu'))
-        model.add(Dense(4, activation='linear'))
+        model.add(Dense(5, activation='linear'))
         self.optimizer = Adam(lr=learning_rate)
         # model.compile(loss='mse', optimizer=self.optimizer)
         model.compile(loss=huberloss, optimizer=self.optimizer)
@@ -360,8 +340,6 @@ class DQN:
 
         for i in target:
             currentStep = 0.00
-            #print("current=")
-            #print(i)
 
             while True:
                 #量子化誤差があるため、指定桁数より大きめでクロップする
@@ -370,9 +348,7 @@ class DQN:
                     break
 
                 currentStep += step
-        
-            #print("scaled=")
-            #print(scaledData[index])
+
             index += 1
         
         return scaledData
@@ -393,12 +369,13 @@ class DQN:
 
 
     def replay_experience(self, batch_size):
+        #足りない場合は実施しない
         if len(self.memory < batch_size):
             return
 
         batch_size = min(batch_size, len(self.memory))
         inputs = np.zeros((batch_size,6))
-        targets = np.zeros((batch_size, 4))
+        targets = np.zeros((batch_size, 5))
         minibatch = random.sample(self.memory, batch_size)
     
         for i in range(batch_size):
@@ -433,12 +410,14 @@ class DQN:
                 #同じ価値が複数含まれる可能性がある & 毎回同じ値を選択しないようにするため。
                 next_action_num = random.choice(best_actions_num)
 
+                #predictの戻り値をチェック
                 target = reward + self.alpha * self.model.predict(np.reshape(next_state,(1,6)))[0][next_action_num]
 
             targets[i] = self.model.predict(np.reshape(state,(1,6)))
+            #選択した行動のみ更新するため上書き
             targets[i][action_number] = target
 
-        #outは無効値が0になっている。
+        #targetsは無効値が0になっている。→怪しい
         self.model.fit(inputs, targets, epochs=1, verbose=1) #callbacks = [self.early_stopping])
         
         #減衰はもともとここにあった
@@ -464,24 +443,13 @@ class DQN:
         elif cnt == 2:
             return np.reshape(loopList,len(loopList[0][0]))
 
-    #listはshapeを見れない。
-    #list 
-    #[[0, 0, 0], [0, 0, 0]]
-    #nd 
-    #[[0 0 0]
-    # [0 0 0]]
-
-    #nd
-    #[[1. 1. 1.]
-    # [1. 1. 1.]]
-    #list
-    #[[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
 episodes = 500
 times = 200
 
 dqn = DQN()
 env = bias()
 
+print("train start")
 
 if True:
     for e in range(episodes):
@@ -491,22 +459,26 @@ if True:
         #閾値決めもここでやってる
         env.display()
 
+        #初回は差分がないからランダムに動かす
         movables_state, movables_num = env.get_enable_actions(state)
         action_number = dqn.choice_random_action(movables_num)        
         state = env.action(state,action_number)
 
         score = 0
         for time in range(times):
-            state = env.updateStateDiff()
+            #state = env.updateStateDiff()
 
             movables_state, movables_num = env.get_enable_actions(state)
             action_number = dqn.choice_action_num(e,state, movables_num)
-            #next_stateのみ更新
+
             next_state = env.action(state, action_number)
 
-            #sweep range チェックしてない
+            if action_number == 4:
+                is_completed = True
+            else:
+                is_completed = False
 
-            is_completed = env.is_completed()
+            #is_completed = env.is_completed()
             reward = env.get_reward()
             score = score + reward
             #next_state = action
@@ -520,54 +492,52 @@ if True:
                 break
             state = next_state
 
-        dqn.replay_experience(32)
+        dqn.replay_experience(128)
 
 
+print("train complete!")
 
+print("test start")
 
 #def test(self,env,dqn):
 if True:
     for ii in range(50):
-        env.reset()
+        #testモードで実施
+        env.reset(True)
         state = env.get_state()
+
+        #閾値決めもここでやってる
         env.display()
 
-        movables_state, movables_num = env.get_enable_actions(state)
-        action_number = dqn.choice_random_action(movables_num)        
-        state = env.action(state,action_number)
-
+        #初回は差分がないからランダムに動かす
         movables_state, movables_num = env.get_enable_actions(state)
         action_number = dqn.choice_random_action(movables_num)        
         state = env.action(state,action_number)
 
         score = 0
         for time in range(times):
-            state = env.updateStateDiff()
 
             movables_state, movables_num = env.get_enable_actions(state)
-            action_number = dqn.choice_best_action_num(state, movables_num)
-            #next_stateのみ更新
+            action_number = dqn.choice_best_action_number(e,state, movables_num)
+
             next_state = env.action(state, action_number)
 
-            #sweep range チェックしてない
+            if action_number == 4:
+                is_completed = True
+            else:
+                is_completed = False
 
-            is_completed = env.is_completed()
+            #is_completed = env.is_completed()
             reward = env.get_reward()
             score = score + reward
 
             if is_completed or time == (times - 1):
                 #print("")
-                if ii % 10 == 0:
+                if e % 10 == 0:
                     print("episode: {}, score: {}, time {}".format(e, score, time))
                 break
             state = next_state
 
-print("train start")
-
-
-
-print("train complete!")
-print("test start")
 
 #self.test(env,dqn)
 
