@@ -1,10 +1,375 @@
-
 #!/usr/bin/env python
-
 # -*- coding: utf-8 -*-
 
+import sys
+import random
+
+class test(object):
+    def make(self, tData, vData, env_name=""):
+        self.env_name = env_name
+        self.width = 15
+        self.height = 8
+        self.channel = 6
+        self.additionalChannel = 6
+        self.index_teacher = 5
+        self.input_dim = self.channel + self.additionalChannel + 2
+        self.field_all = []
+        self.field = []
+        self.test_fields = []
+        self.display_list = []
+        self.reward = 0
+        self.done = False
+        self.action_space = 5
+
+        self.currentState = []
+        self.threshold = 0.95
+        self.currentMax = 0
+        self.currentTarget = []
+        self.oldState = []
+        self.is_overRange = False
+        
+        self.reward_out_range = -1
+        self.reward_continue = 0
+        self.reward_complete = 1
+        self.history = []
+
+        self.field_all = np.array(tData) #np.reshape(npx,[-1,self.width,self.height,self.channel])
+        testl1 = self.field_all[0]
+        testl2 = self.field_all[1]
+
+        self.test_fields = np.array(vData) #np.reshape(npx_test,[-1,self.width,self.height,self.channel])
+
+        self.reset()
+
+        return self
+
+    def reset(self,isTest=False):
+        self.is_overRange = False
+        self.done = False
+        self.history = []
+
+        if isTest == True:
+            self.field = np.array(self.test_fields[random.randint(0,len(self.test_fields) - 1)])
+        else:
+            index = random.randint(0,len(self.field_all) - 1)
+            #print('selectedIndex:' + str(index))
+            self.field = np.array(self.field_all[index])
+
+        x = random.randint(0,self.width - 1)
+        y = random.randint(0,self.height - 1)
+        # ch0~4
+        self.currentTarget = []
+        self.currentState = []
+        self.currentState.append(x)
+        self.currentState.append(y)
+        
+        for i in self.field[x,y]:
+            self.currentState.append(i)
+
+        #前回との差分を追加(centerも入れる。)
+        for j in range(self.additionalChannel):
+            self.currentState.append(0)
+        self.oldState = np.array(self.currentState)
+
+        #thresholdの設定
+        self.display()
+
+        return self.currentState
 
 
+    def display(self, point=None):
+        #全行表示する場合
+        #np.set_printoptions(threshold=np.inf)
+
+        disp = []
+        tmpMax = 0.0
+        self.currentMax = 0.0
+        for y in range(self.height):
+            x_list = []
+            for x in range(self.width):
+                x_list.append(self.field[x,y,self.index_teacher])
+            tmpMax = max(x_list)
+            if tmpMax > self.currentMax:
+                self.currentMax = tmpMax
+
+        self.threshold = self.currentMax * 0.95
+
+        #set targetList
+        for y in range(self.height):
+            x_list = []
+            for x in range(self.width):
+                a = self.field[x,y,self.channel - 1]
+                if self.field[x,y,self.channel - 1] > self.threshold:
+                    x_list.append([x,y])
+            self.currentTarget.extend(x_list)
+
+
+
+    def render(self,episode, step, number = 0):
+        np.set_printoptions(threshold=np.inf,suppress=True)
+        fit1 =  np.zeros((15,8))
+        fi2 = np.array([['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃'],
+                       ['＃','＃','＃','＃','＃','＃','＃','＃']])
+
+        lista = []
+        for lista in self.currentTarget:
+            fi2[int(lista[0]),int(lista[1])] = '〇'
+
+        listb = []
+        for listb in self.history:
+            fi2[int(listb[0]),int(listb[1])] = listb[2]
+
+        fi2[int(self.currentState[0]),int(self.currentState[1])] = '■'
+
+        with open(args.env_name+'_output.txt','a') as f:
+            f.write('------------------' + '\n')
+            f.write('actNumber:' + str(number) + ',episode:' + str(episode) + ',step:' + str(step) +  '\n')
+            f.write(str(fi2))
+            #for fi in fi2:
+            #    f.write(str(fi))
+            #    f.write(',')
+            f.write('\n')
+            f.write('------------------' + '\n')
+
+        #print('------------------------')
+        #print(fi2)
+        #print('------------------------')
+
+        np.set_printoptions(threshold=1000,suppress=True)
+
+
+
+    def get_reward(self):
+        reward = self.reward_continue
+        is_completed = False
+
+        #xとyを足すから+2
+        if self.currentState[self.index_teacher + 2] > self.threshold:
+            reward = self.reward_complete
+            is_completed = True
+
+        return reward, is_completed
+
+
+
+    def step(self, act):
+        tmpState = np.array(self.currentState)
+
+        if self.is_overRange == True:
+            print('out of range old')
+            self.reward = self.reward_out_range
+            self.done = True
+            return self.currentState, self.reward, self.done
+        
+        # range 判定必須
+        if act[0] == 1:
+            tmp = [tmpState[0],tmpState[1],"↓"]
+            self.history.append(tmp)
+            tmpState[0] += 1
+
+        elif act[1] == 1:
+            tmp = [tmpState[0],tmpState[1],"↑"]
+            self.history.append(tmp)
+            tmpState[0] -= 1
+        elif act[2] == 1:
+            tmp = [tmpState[0],tmpState[1],"→"]
+            self.history.append(tmp)
+            tmpState[1] += 1
+        elif act[3] == 1:
+            tmp = [tmpState[0],tmpState[1],"←"]
+            self.history.append(tmp)
+            tmpState[1] -= 1
+        elif act[4] == 1:
+            tmpState[0] += 0
+            tmpState[1] += 0
+
+        # update後の値 0 < x < width , 0 < y < height
+        if tmpState[0] <= (self.width-1) and tmpState[0] >= 0 and tmpState[1] <= (self.height-1) and tmpState[1] >= 0:
+            self.is_overRange = False
+        else:
+            print('out of range')
+            self.is_overRange = True
+            self.reward = self.reward_out_range
+            self.done = True
+            return self.currentState, self.reward, self.done
+
+        #ここで内部ステータスを更新する
+        nextState = np.zeros(14)
+        nextState[0] = tmpState[0]
+        nextState[1] = tmpState[1]
+        nextState[2:8] = self.field[int(tmpState[0]),int(tmpState[1])][0:6]
+
+        # 差分
+        nextState[8] = nextState[2] - tmpState[2]
+        nextState[9] = nextState[3] - tmpState[3]
+        nextState[10] = nextState[4] - tmpState[4]
+        nextState[11] = nextState[5] - tmpState[5]
+        nextState[12] = nextState[6] - tmpState[6]
+        nextState[13] = nextState[7] - tmpState[7]
+
+        self.oldState = np.array(self.currentState)
+        self.currentState = np.array(nextState)
+
+        self.reward, self.done = self.get_reward()
+
+        # stateにはTも含まれているため必要な部分だけを返す
+        #self.render()
+
+        #例えば (0~12まで) self.currentState[:13], self.reward, self.done
+        return self.currentState, self.reward, self.done
+
+#bias EOF
+
+
+---------------------------------------
+
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+import numpy as np
+import os
+
+class load:
+    def __init__(self,version):
+        #全体に対して正規化してる(1024じゃなくて、取得した値の最大値)
+        self.width = 15
+        self.height = 8
+        self.channel = 6
+
+        if version == 4:
+            npx1 = np.loadtxt('v4\\1.csv',delimiter=",")
+            npx2 = np.loadtxt('v4\\2.csv',delimiter=",")
+            npx3 = np.loadtxt('v4\\3.csv',delimiter=",")
+            npx4 = np.loadtxt('v4\\4.csv',delimiter=",")
+            npx_test = np.loadtxt('v4\\5.csv',delimiter=",")
+        elif version == 3:
+            npx1 = np.loadtxt('v3\\1.csv',delimiter=",")
+            npx2 = np.loadtxt('v3\\2.csv',delimiter=",")
+            npx3 = np.loadtxt('v3\\3.csv',delimiter=",")
+            npx4 = np.loadtxt('v3\\4.csv',delimiter=",")
+            npx_test = np.loadtxt('v3\\5.csv',delimiter=",")
+        elif version == 2:
+            npx1 = np.loadtxt('v4\\1.csv',delimiter=",")
+            npx2 = np.loadtxt('v4\\2.csv',delimiter=",")
+            npx3 = np.loadtxt('v4\\1.csv',delimiter=",")
+            npx4 = np.loadtxt('v4\\2.csv',delimiter=",")
+            npx_test = np.loadtxt('v4\\t.csv',delimiter=",")
+
+
+        npx = []
+        npx.extend(npx1)
+        npx.extend(npx2)
+        npx.extend(npx3)
+        npx.extend(npx4)
+        self.maze_list = np.reshape(npx,[-1,self.width,self.height,self.channel])
+
+        testl1 = self.maze_list[0]
+        testl2 = self.maze_list[1]
+
+        self.test_list = np.reshape(npx_test,[-1,self.width,self.height,self.channel])
+
+    def getAllData(self):
+        return self.maze_list, self.test_list
+
+    def getData(self, isTest=False):
+         if isTest == True:
+            return self.test_list
+         else:
+            return self.maze_list
+
+
+
+
+import glob
+import os
+from datetime import datetime
+import pandas as pd
+
+class csv_concatter():
+    def __init__(self, capacity):
+        SOURCE_DIR = "C:\\Development\\"
+
+        log_files = glob.glob(SOURCE_DIR + "\\*.csv")
+
+        progress = 0
+
+        csv_list = []
+
+        for log_file in log_files:
+            if progress % 10 == 0:
+                print(str(progress) + "/" + str(len(log_files)))
+            progress += 1
+            
+            df = pd.read_csv(log_file, engine='python')
+            csv_list.append(df)
+
+        df = pd.concat(csv_list)
+
+        df.to_csv(SOURCE_DIR + "\\concate.csv", index = False, encoding='utf-8')
+
+import random
+import shutil
+
+class file_splt():
+    def __init__(self):
+        SOURCE_DIR = "C:\\Development\\source\\"
+        TRAIN_DIR = "C:\\Development\\dest\\train\\"
+        TRAIN_VAL_DIR = "C:\\Development\\dest\\train_val\\"
+        TEST_DIR = "C:\\Development\\dest\\test\\"
+
+        os.makedirs(TRAIN_DIR, exist_ok = True)
+        os.makedirs(TRAIN_VAL_DIR, exist_ok = True)
+        os.makedirs(TEST_DIR, exist_ok = True)
+
+        image_files = glob.glob(SOURCE_DIR + "*.csv")
+        random.shuffle(image_files)
+
+        progress = 0
+
+        train_len = int(len(image_files) * 0.8)
+        for i in range(train_len):
+            shutil.move(image_files[i], TRAIN_DIR)
+    
+            progress += 1
+            if (progress % 100 == 0):
+                print(str(progress) + "/" + str(len(image_files)))
+
+        val_len = int((len(image_files) - train_len) / 2)
+        for i in range(train_len, train_len + val_len):
+            shutil.move(image_files[i], TRAIN_VAL_DIR)
+
+            progress += 1
+            if (progress % 100 == 0):
+                print(str(progress) + "/" + str(len(image_files)))
+
+        for i in range(train_len + val_len, len(image_files)):
+            shutil.move(image_files[i], TEST_DIR)
+
+            progress += 1
+            if (progress % 100 == 0):
+                print(str(progress) + "/" + str(len(image_files)))
+
+        print("end")
+
+# loadData EOF
+
+---------------------------------------
+
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
 
 
 from envi import bias
@@ -42,6 +407,10 @@ class Actor:
                  number,
 
                  sess,
+
+                 tData,
+
+                 vData,
 
                  param_copy_interval=400,
 
@@ -120,10 +489,8 @@ class Actor:
 
 
         # 環境の作成
-        self.env = envi.make(args.env_name)
-
-
-
+        dummy = bias()
+        self.env = dummy.make(tData, vData, args.env_name)
 
 
         self.num = number
@@ -309,9 +676,10 @@ class Actor:
 
 
     def build_network(self):
-
+        #つまり、input shapeの順番はchannel last(None, データサイズ, 変数の種類数)が正しいのではないかと思います。
         #l_input = Input(shape=(4,84,84))
-        l_input = Input(shape=(14,7))
+        #l_input = Input(shape=(14,))
+        l_input = Input(shape=(14)) 
         fltn = Dense(512, activation='relu', name="dense_v1_"+str(self.num))(l_input)
 
         v = Dense(512, activation='relu', name="dense_v1_"+str(self.num))(fltn)
@@ -449,8 +817,9 @@ class Actor:
 
 
     def run(self):# , server):
+        eps_per_render = round(self.num_episodes/5,0)
 
-        for _ in range(self.num_episodes):
+        for i in range(self.num_episodes):
 
             terminal = False
 
@@ -460,24 +829,30 @@ class Actor:
 
                 last_observation = observation
 
-                observation, _, _, _ = self.env.step(0)  # Do nothing
+                rand_act = random.randint(0,4)
+                sel_act_vec = np.zeros(5)
+                sel_act_vec[rand_act] = 1
+                observation, _, _, _ = self.env.step(sel_act_vec)    #ランダムに変更
+                #observation, _, _, _ = self.env.step(0)  # Do nothing
+
 
             state = self.get_initial_state(observation, last_observation)
 
             start = time.time()
 
-
-
+            steps = 0
             while not terminal:
 
                 last_observation = observation
 
                 action, q = self.get_action_and_q(state)
 
-
+                #デバッグ用(マルチスレッド上では動かないかもしれない)
+                if i % eps_per_render == 0:
+                    self.env.render(i,steps,self.num)
 
                 observation, reward_ori, terminal, _ = self.env.step(action)
-
+                steps += 1
                 reward = np.sign(reward_ori)
                 
                 # 必須ではないため一旦削除
@@ -693,770 +1068,9 @@ class Actor:
 
 # act EOF
 
-
+--------------------------------
 
 #!/usr/bin/env python
-
-# -*- coding: utf-8 -*-
-
-
-from PIL import Image
-import os
-import sys
-import random
-import numpy as np
-import matplotlib.pyplot as plt
-
-class bias(object):
-    # 毎回ファイルを読み込むと時間がかかるから工夫する
-
-
-    #def __init__(self):
-    def make(self, env_name=""):
-        self.width = 15
-        self.height = 8
-        self.channel = 6
-        self.additionalChannel = 6
-        self.index_teacher = 5
-        self.input_dim = self.channel + self.additionalChannel + 2
-        self.field_all = []
-        self.field = []
-        self.test_fields = []
-        self.display_list = []
-        self.reward = 0
-        self.done = False
-
-        self.currentState = []
-        self.threshold = 0.95
-        self.currentMax = 0
-        self.currentTarget = []
-        self.oldState = []
-        self.is_overRange = False
-        
-        self.reward_out_range = -1
-        self.reward_continue = 0
-        self.reward_complete = 1
-
-        #全体に対して正規化してる(1024じゃなくて、取得した値の最大値)
-        npx1 = np.loadtxt('v4\\1.csv',delimiter=",")
-        npx2 = np.loadtxt('v4\\2.csv',delimiter=",")
-        npx3 = np.loadtxt('v4\\3.csv',delimiter=",")
-        npx4 = np.loadtxt('v4\\4.csv',delimiter=",")
-        npx_test = np.loadtxt('v4\\5.csv',delimiter=",")
-
-        npx = []
-        npx.extend(npx1)
-        npx.extend(npx2)
-        npx.extend(npx3)
-        npx.extend(npx4)
-        self.field_all = np.reshape(npx,[-1,self.width,self.height,self.channel])
-        testl1 = self.field_all[0]
-        testl2 = self.field_all[1]
-
-        self.test_fields = np.reshape(npx_test,[-1,self.width,self.height,self.channel])
-
-        self.reset()
-
-        return self
-
-
-    def reset(self,isTest=False):
-        if isTest == True:
-            self.field = self.test_fields[random.randint(0,len(self.test_fields[0]) - 1)]
-        else:
-            self.field = self.field_all[random.randint(0,len(self.field_all[0]) - 1)]
-        # x,y,ch0~4
-        
-        x = random.randint(0,self.width - 1)
-        y = random.randint(0,self.height - 1)
-        # ch0~4
-        self.currentTarget = []
-        self.currentState = []
-        self.currentState.append(x)
-        self.currentState.append(y)
-        
-        for i in self.field[x,y]:
-            self.currentState.extend(i)
-        #self.display_list = self.field
-
-        #前回との差分を追加(centerも入れる。)
-        for j in range(self.additionalChannel):
-            self.currentState.append(0) #数字の0で埋める
-        self.oldState = self.currentState
-        self.is_overRanged = False
-
-        #thresholdの設定
-        display()
-
-        #obsを返す
-        return self.currentState
-
-
-    def resetold(self,isTest=False):
-        if isTest == True:
-            self.test_fields = self.field_all[random.randint(0,len(self.field_all[0]) - 1)]
-        else:
-            self.field = self.field_all[random.randint(0,len(self.field_all[0]) - 1)]
-        # x,y,ch0~4
-        
-        x = random.randint(0,self.width - 1)
-        y = random.randint(0,self.height - 1)
-        # ch0~4
-        self.currentTarget = []
-        self.currentState = []
-        self.currentState.append(x)
-        self.currentState.append(y)
-        
-        for i in self.field[x,y]:
-            self.currentState.append(i)
-        self.display_list = self.field
-
-        #前回との差分を追加 0~5 の6個 (centerも入れる。)
-        for j in range(self.additionalChannel):
-            self.currentState.append(0)
-        self.oldState = self.currentState
-
-        #staticの初期化
-        self.is_overRanged = False
-        self.done = False
-        self.reward = 0
-        self.threshold = 0
-        self.currentMax = 0
-
-        #thresholdの設定
-        display()
-
-        #obsを返す
-        return self.currentState
-
-    # stateは勝手に内部で更新されるという前提
-    # actは1hot表記
-    def step(self, act):
-        tmpState = self.currentState
-        
-        if self.is_overRange == True:
-            self.reward = self.reward_out_range
-            self.done = True
-            return self.currentState, self.reward, self.done
-        
-        # range 判定必須
-        if act[0] == 1:
-            tmpState[0] += 1
-        elif act[1] == 1:
-            tmpState[0] -= 1
-        elif act[2] == 1:
-            tmpState[1] += 1
-        elif act[3] == 1:
-            tmpState[1] -= 1
-        elif act[4] == 1:
-            tmpState[0] += 0
-            tmpState[1] += 0
-
-        # update後の値 0 < x < width , 0 < y < height
-        if tmpState[0] < self.width-1 and tmpStete[0] >= 0 and tmpState[0] and tmpState[1] < self.height-1 and tmpState[1] >= 0:
-            self.is_overRange = False
-        else:
-            self.is_overRange = True
-            self.reward = self.reward_out_range
-            self.done = True
-            return self.currentState, self.reward, self.done
-
-        #ここで内部ステータスを更新する
-        nextState = np.zeros(14)
-        nextState[0] = tmpState[0]
-        nextState[1] = tmpState[1]
-        next_state[2:8] = self.field[int(tmpState[0]),int(tmpState[1])][0:6]
-        #nextState[2] = self.field[int(tmpState[0]),int(tmpState[1])][0]
-        #nextState[3] = self.field[int(tmpState[0]),int(tmpState[1])][1]
-        #nextState[4] = self.field[int(tmpState[0]),int(tmpState[1])][2]
-        #nextState[5] = self.field[int(tmpState[0]),int(tmpState[1])][3]
-        #nextState[6] = self.field[int(tmpState[0]),int(tmpState[1])][4]
-        #nextState[7] = self.field[int(tmpState[0]),int(tmpState[1])][5]
-
-        # 差分
-        nextState[8] = nextState[2] - state[2]
-        nextState[9] = nextState[3] - state[3]
-        nextState[10] = nextState[4] - state[4]
-        nextState[11] = nextState[5] - state[5]
-        nextState[12] = nextState[6] - state[6]
-        nextState[13] = nextState[7] - state[7]
-
-        self.oldState = self.currentState
-        self.currentState = nextState
-
-        # 本来positionは知りえないが、とりあえず渡しておく。
-        # reward terminal(1:done,0:conti)も返す
-        # out of rangeを判定する必要がある。
-
-        self.reward, self.done = self.get_reward()
-        # self.done = self.is_completed()
-
-        # stateにはTも含まれているため必要な部分だけを返す
-
-        #例えば (0~12まで) self.currentState[:13], self.reward, self.done
-        return self.currentState, self.reward, self.done
-
-
-
-    def render(self):
-        return
-
-
-    def display(self, point=None):
-        disp = []
-        tmpMax = 0.0
-        self.currentMax = 0.0
-        for y in range(self.height):
-            x_list = []
-            for x in range(self.width):
-                x_list.append(self.field[x,y,self.index_teacher])
-            #disp.append(x_list)
-            tmpMax = max(x_list)
-            if tmpMax > self.currentMax:
-                self.currentMax = tmpMax
-
-        #self.display_list = disp
-        self.threshold = self.currentMax * 0.95
-
-        #set targetList
-        for y in range(self.height):
-            x_list = []
-            for x in range(self.width):
-                a = self.field[x,y,self.channel - 1]
-                if self.field[x,y,self.channel - 1] > self.threshold:
-                    x_list.append([x,y])
-            self.currentTarget.extend(x_list)
-    
-
-       # disp[self.currentState[1]][self.currentState[0]] = 0.0
-
-
-
-    def is_completed(self):
-        #xとyを足すから+2
-        if self.currentState[self.index_teacher + 2] > self.threshold:
-            is_completed = True
-        else:
-            is_completed = False
-
-        return is_completed
-
-
-    def get_reward(self):
-        reward = self.reward_continue
-        is_completed = False
-
-        #xとyを足すから+2
-        if self.currentState[self.index_teacher + 2] > self.threshold:
-            reward = self.reward_complete
-            is_completed = True
-
-        return reward, is_completed
-    
-
-
-    def get_state(self):
-        return self.currentState
-
-    def get_enable_acts(self, state):
-        
-        next_action_states = []
-        next_action_num = []
-
-        #ここでは、x:[0] , y:[1]として処理→ほんとにそうなっているのか？
-        if state[0] + 1 < self.width and state[0] + 1 >= 0  and state[1] < self.height and state[1] >= 0:
-            next_action_state = []
-            next_action_state.extend((state[0] + 1,state[1]))
-            next_action_state.extend(self.field[int(state[0]+1),int(state[1])])
-            next_action_states.append(next_action_state)
-            next_action_num.append(0)
-
-        if state[0] - 1 >= 0 and state[0] - 1 < self.width and state[1] < self.height and state[1] >= 0:
-            next_action_state = []
-            next_action_state.extend((state[0] - 1,state[1]))
-            next_action_state.extend(self.field[int(state[0]-1),int(state[1])])
-            next_action_states.append(next_action_state)
-            next_action_num.append(1)
-
-        if state[1] + 1 < self.height and state[1] + 1 >= 0 and state[0] < self.width and state[0] >= 0:
-            next_action_state = []
-            next_action_state.extend((state[0] ,state[1]+1))
-            next_action_state.extend(self.field[int(state[0]),int(state[1]+1)])
-            next_action_states.append(next_action_state)
-            next_action_num.append(2)
-
-        if state[1] - 1 >= 0 and state[1] - 1 < self.height and state[0] < self.width and state[0] >= 0:
-            next_action_state = []
-            next_action_state.extend((state[0] ,state[1]-1))
-            next_action_state.extend(self.field[int(state[0]),int(state[1]-1)])
-            next_action_states.append(next_action_state)
-            next_action_num.append(3)
-
-        #stopは無条件で追加
-        stop_action_state = []
-        stop_action_state.extend((state[0] ,state[1]))
-        stop_action_state.extend(self.field[int(state[0]),int(state[1])])
-        next_action_states.append(stop_action_state)
-        next_action_num.append(4)
-
-        return next_action_states,next_action_num
-
-    def updateStateDiff(self):
-        #self.oldState = self.currentState
-        tmpState = self.currentState
-        for i in range(self.additionalChannel):
-            self.currentState[self.channel + 1 + i] = self.currentState[i + 2] - self.oldState[i + 2]
-
-        self.oldState = tmpState
-
-        return self.currentState
-
-    #for debug
-    def get_target(self):
-        return self.currentTarget
-
-    def get_threshold(self):
-        return self.threshold
-
-    def action(self, state, action_number):
-        next_state = state
-
-        if action_number == 0:
-            next_state[0] += 1
-        elif action_number == 1:
-            next_state[0] -= 1
-        elif action_number == 2:
-            next_state[1] += 1
-        elif action_number == 3:
-            next_state[1] -= 1
-
-        #ここで内部ステータスを更新する
-        next_action_state = np.zeros(14)
-        next_action_state[0] = next_state[0]
-        next_action_state[1] = next_state[1]
-        next_action_state[2] = self.field[int(next_state[0]),int(next_state[1])][0]
-        next_action_state[3] = self.field[int(next_state[0]),int(next_state[1])][1]
-        next_action_state[4] = self.field[int(next_state[0]),int(next_state[1])][2]
-        next_action_state[5] = self.field[int(next_state[0]),int(next_state[1])][3]
-        next_action_state[6] = self.field[int(next_state[0]),int(next_state[1])][4]
-        next_action_state[7] = self.field[int(next_state[0]),int(next_state[1])][5]
-
-        #next_action_state.extend(self.field[int(next_state[0]),int(next_state[1])])
-        
-        next_action_state[8] = next_action_state[2] - state[2]
-        next_action_state[9] = next_action_state[3] - state[3]
-        next_action_state[10] = next_action_state[4] - state[4]
-        next_action_state[11] = next_action_state[5] - state[5]
-        next_action_state[12] = next_action_state[6] - state[6]
-        next_action_state[13] = next_action_state[7] - state[7]
-
-        #おかしかったらreshapeする
-        #next_action_state = np.reshape(next_action_state,(1,13))
-
-        self.oldState = self.currentState
-        self.currentState = next_action_state
-
-        #dummy = self.checkOverRange(next_state)
-        return self.currentState
-
-
-
-DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
-MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
-
-
-# coding: shift-JI
-import tensorflow as tf
-from keras.models import Sequential
-from keras.layers import Dense, Activation, Flatten
-from keras.optimizers import Adam, RMSprop
-from collections import deque
-from keras import backend as K
-from keras.callbacks import EarlyStopping
-from keras import metrics
-
-
-# [1]損失関数の定義
-# 損失関数にhuber関数を使用します
-# 参考https://github.com/jaara/AI-blog/blob/master/CartPole-DQN.py
-def huberloss(y_true, y_pred):
-    err = y_true - y_pred
-    cond = K.abs(err) < 1.0
-    L2 = 0.5 * K.square(err)
-    L1 = (K.abs(err) - 0.5)
-    loss = tf.where(cond, L2, L1)  # Keras does not cover where function in tensorflow :-(
-    return K.mean(loss)
-
-class DQN:
-
-    def __init__(self, learning_rate=0.01, state_size=12, action_size=5, hidden_size=64, memorylength = 200000):
-        self.memory = deque(maxlen=memorylength) 
-        self.epsilon = 1.0
-        self.e_decay = 0.9990#0.9999 # epsilon decay rate
-        self.e_min = 0.001 # minimum rate of epsilon
-        self.alpha = 0.9
-        self.stateSize = state_size
-        self.actionSize = action_size
-
-        model = Sequential()
-        model.add(Dense(hidden_size, input_dim=self.stateSize, activation='tanh'))
-        #model.add(Flatten())
-        model.add(Dense(hidden_size, activation='tanh'))
-        model.add(Dense(hidden_size, activation='tanh'))
-        model.add(Dense(self.actionSize, activation='linear'))
-        self.optimizer = Adam(lr=learning_rate)
-        # model.compile(loss='mse', optimizer=self.optimizer)
-        model.compile(loss="categorical_crossentropy", optimizer=self.optimizer)
-        #model.compile(loss="mse", optimizer=RMSprop(lr=0.001),
-        #metrics=[metrics.categorical_crossentropy, metrics.mae,
-        #metrics.categorical_accuracy])
-        self.model = model
-        #self.early_stopping = EarlyStopping(monitor = 'val_loss', patience =
-        #3, verbose = 1)
-        self.model.summary()
-
-    def choice_action(self, episode, state, movables_number):
-        #self.epsilon = self.e_min + self.e_decay / (1.0 + episode)
-        randval = self.e_min + self.e_decay / (1.0 + episode)
-        if randval >= np.random.uniform(0, 1):    
-            return random.choice(movables_number)
-
-        else:
-            return self.choice_best_action_number(state,movables_number)
-
-    def choice_random_action(self,movables_number):
-        return random.choice(movables_number)
-
-    def choice_best_action_number(self, state,movables_number):
-        #0~3までの数値が返ってくる。
-        best_actions_num = []
-        max_action_value = -99999.9
-
-        reshaped_state = self.reshapeAndScaleForTain(state)
-        predicted_act_vals = self.model.predict(np.reshape(reshaped_state,(1,self.stateSize)))
-
-        predicted_act_vals = self.loopListToSinglendArray(predicted_act_vals,1)
-        
-        # 最大値探索の時にmovablesに入っていない要素は範囲を超えてしまっている。
-        # 選ばせないようにしたいから。
-        predicted_movables_act = []
-        for i in range(self.actionSize):
-            predicted_movables_act.append(max_action_value)
-
-        for number in movables_number:
-            predicted_movables_act[number] = predicted_act_vals[number]#self.loopListToSinglendArray(predicted_act_vals[number],1)
-
-        #選択可能なものの中で最大値探索
-        i = 0
-        for act_val in predicted_movables_act:
-            if act_val > max_action_value:
-                best_actions_num = [i,]
-                max_action_value = act_val
-            elif act_val == max_action_value:
-                best_actions_num.append(i)
-            i += 1
-
-        #同じ価値が複数含まれる可能性がある & 毎回同じ値を選択しないようにするため。
-        return random.choice(best_actions_num)
-
-    def scalling_frex(self,target,step,num):
-        scaledData = []
-        i = 0.0
-        currentStep = 0.00
-        index = 0
-
-        for i in target:
-            currentStep = 0.00
-
-            while True:
-                #量子化誤差があるため、指定桁数より大きめでクロップする
-                if i <= round(currentStep,num + 2):
-                    scaledData.append(round(currentStep, num))
-                    break
-
-                currentStep += step
-
-            index += 1
-        
-        return scaledData
-
-    def reshapeAndScaleForTain(self,state):
-        validData = []
-        #リスト形式
-        #validData.extend(state[8:])
-        validData.extend(state[2:8])
-
-        #スケールする
-        validData = self.scalling_frex(validData,0.05,2)
-
-        #validData.extend(state[8:])
-        return validData
-
-
-    def remember_memory(self, state, action_number, reward, next_state, next_state_movables, is_completed):
-        self.memory.append((state, action_number, reward, next_state, next_state_movables, is_completed))
-
-
-    def replay_experience(self, batch_size):
-        #足りない場合は実施しない
-        if len(self.memory) < batch_size:
-            return
-
-        batch_size = min(batch_size, len(self.memory))
-        inputs = np.zeros((batch_size,self.stateSize))
-        targets = np.zeros((batch_size, self.actionSize))
-        minibatch = random.sample(self.memory, batch_size)
-    
-        for ii in range(batch_size):
-            state, action_number, reward, next_state, next_state_movables, is_completed = minibatch[ii]
-            state = self.reshapeAndScaleForTain(state)
-            inputs[ii:ii + 1] = state
-            target = reward
-            max_action_value = -9999.9
-            
-            if is_completed:
-                target = reward
-            else:
-                next_rewards = []
-                best_actions = []
-                next_state = self.reshapeAndScaleForTain(next_state)
-                retmainQs = self.model.predict(np.reshape(next_state,(1,self.stateSize)))
-                #retmainQs.flatten()
-                #argmaxなので添え字が返ってくる (最初に見つかったMAXなので注意)
-                #next_action_num = np.argmax(retmainQs)
-
-                #最大値探索
-                i = 0
-                for retmainQ in retmainQs:
-                    for Q in retmainQ:
-                        if Q > max_action_value:
-                            best_actions_num = [i,]
-                            max_action_value = Q
-                        elif Q == max_action_value:
-                            best_actions_num.append(i)
-                        i += 1
-                    break
-                #同じ価値が複数含まれる可能性がある & 毎回同じ値を選択しないようにするため。
-                next_action_num = random.choice(best_actions_num)
-
-                #predictの戻り値をチェック
-                target = reward + self.alpha * self.model.predict(np.reshape(next_state,(1,self.stateSize)))[0][next_action_num]
-
-            targets[ii:ii+1] = self.model.predict(np.reshape(state,(1,self.stateSize)))
-            #選択した行動のみ更新するため上書き
-            targets[ii][action_number] = target
-
-        #targetsは無効値が0になっている。→怪しい
-        self.model.fit(inputs, targets, epochs=1, verbose=0) #callbacks = [self.early_stopping])
-        
-        #減衰はもともとここにあった
-        if self.epsilon > self.e_min:
-            self.epsilon *= self.e_decay
-
-
-    def unison_shuffled_copies3(a, b, c):
-        p = np.random.permutation(len(a))
-        return a[p], b[p], c[p]
-
-    def ndArrayToList(self, ndState):
-        return ndState.tolist()
-
-    def listTondArray(self, listState):
-        return np.array(listState)
-
-    def loopListToSinglendArray(self, loopList, cnt):
-        #要素数が分かれば処理可能
-        if cnt == 1:
-            #shapeはこういう形式 (3,)
-            return np.reshape(loopList,len(loopList[0]))
-        elif cnt == 2:
-            return np.reshape(loopList,len(loopList[0][0]))
-
-    def get_predictValue(self,state):
-        digitize_state = self.reshapeAndScaleForTain(state)
-        retmainQs = self.model.predict(np.reshape(digitize_state,(1,self.stateSize)))
-        return retmainQs
-
-train_episodes = 500
-test_episodes = 100
-steps = 100
-stateSize = 6
-actionSize = 5
-memoryLength = 10000
-
-dqn = DQN(state_size=stateSize,action_size=actionSize,memorylength=memoryLength)
-env = bias()
-
-print("train start")
-
-path_w = 'train_p14.txt'
-
-with open(path_w, mode='w') as f:
-    s = "episodes={},steps={},stateSize={},actionSize={},memoryLength={}\n".format(train_episodes,steps,stateSize,actionSize,memoryLength)
-    f.write(s)
-    if True:
-        for e in range(train_episodes):
-            env.reset()
-            state = env.get_state()
-            #print("e=",e)
-            #閾値決めもここでやってる
-            env.display()
-
-            #初回は差分がないからランダムに動かす
-            movables_state, movables_num = env.get_enable_actions(state)
-            action_number = dqn.choice_random_action(movables_num)        
-            state = env.action(state,action_number)
-
-            score = 0
-            for time in range(steps):
-                movables_state, movables_num = env.get_enable_actions(state)
-                action_number = dqn.choice_action(e,state, movables_num)
-
-                next_state = env.action(state, action_number)
-
-                if action_number == 4:
-                    is_completed = True
-                else:
-                    is_completed = False
-
-                #is_completed = env.is_completed()
-                reward = env.get_reward()
-                score = score + reward
-                next_state_movables, nexnext_movables_num = env.get_enable_actions(next_state)
-                dqn.remember_memory(state, action_number, reward, next_state, next_state_movables, is_completed)
-                if is_completed or time == (steps - 1):
-                    str = "train episode: {}, score: {}, time {}\n".format(e, score, time)
-                    f.write(str)
-                    print("episode: {}, score: {}, time {}".format(e, score, time))
-                    break
-                state = next_state
-
-            dqn.replay_experience(32)
-
-
-print("train complete!")
-
-print("test start")
-
-path_t = 'test_p14.txt'
-
-with open(path_t, mode='w') as f:
-    #def test(self,env,dqn):
-    if True:
-        time = 0
-        for ii in range(test_episodes):
-            #testモードで実施
-            env.reset(True)
-            state = env.get_state()
-
-            #閾値決めもここでやってる
-            env.display()
-
-            #初回は差分がないから行動可能からランダムに動かす
-            movables_state, movables_num = env.get_enable_actions(state)
-            action_number = dqn.choice_random_action(movables_num)        
-            state = env.action(state,action_number)
-
-            score = 0
-            
-            for time in range(steps):
-                if ii < 10:
-                    predictValue = dqn.get_predictValue(state)
-                    str = "testEpochs={}\n, threashold={}\n, currentState={}\n, predictValue={}\n".format(ii,env.get_threshold(),state,predictValue)
-                    f.write(str)
-
-                movables_state, movables_num = env.get_enable_actions(state)
-                action_number = dqn.choice_best_action_number(state, movables_num)
-
-                next_state = env.action(state, action_number)
-
-                if action_number == 4:
-                    is_completed = True
-                else:
-                    is_completed = False
-
-                #is_completed = env.is_completed()
-                reward = env.get_reward()
-                score = score + reward
-
-                if is_completed or time == (steps - 1):
-                    #print("")
-
-                    if e % 10 == 0:
-                        print("episode: {}, score: {}, time {}".format(ii, score, time))
-                    break
-                state = next_state
-            str = "test episode: {}, score: {}, time {}\n".format(ii, score, time)
-            f.write(str)
-
-#self.test(env,dqn)
-
-print("test complete!")
-
-
-# envi EOF
-
-
-#!/usr/bin/env python
-
-# -*- coding: utf-8 -*-
-
-
-
-import os
-
-import multiprocessing as mp
-
-import tensorflow as tf
-
-import numpy as np
-
-import argparse
-
-import time
-
-from envi import bias
-
-import random
-
-from loadData import load
-
-from act import Actor
-
-from learner import Learner
-
-
-
-
-
-def actor_work(args, queues, num):
-
-    # with tf.device('/cpu:0'):
-
-    sess = tf.InteractiveSession()
-
-    actor = Actor(args, queues, num, sess, param_copy_interval=2000, send_size=200)
-
-    actor.run()
-
-
-
-def leaner_work(args, queues):
-
-    # with tf.device('/gpu:0'):
-
-    sess = tf.InteractiveSession()
-
-    leaner = Learner(args, queues, sess, batch_size=126)
-
-    leaner.run()
-
-
-
-
-
-#!/usr/bin/env python
-
 # -*- coding: utf-8 -*-
 
 
@@ -1603,6 +1217,10 @@ class Learner:
 
                  sess,
 
+                 tData,
+
+                 vData,
+
                  #target_update_interval=2500,
                  target_update_interval=1000,
 
@@ -1678,7 +1296,9 @@ class Learner:
 
         #get action num and create env 
         #return [0,1,2,3] ? , not env
-        self.num_actions = 5 #envi.make(args.env_name).action_space.n
+        tmp = bias()
+        self.num_actions = tmp.make(tData, vData, args.env_name).action_space
+        #self.num_actions = 5 #envi.make(args.env_name).action_space.n
 
 
 
@@ -1708,7 +1328,8 @@ class Learner:
 
         self.start = 0
 
-
+        self.tData = tData
+        self.vData = vData
 
         # with tf.device('/gpu:0'):
 
@@ -1807,9 +1428,9 @@ class Learner:
 
 
     def build_network(self):
-
-                #l_input = Input(shape=(4,84,84))
-        l_input = Input(shape=(14,7))
+        #l_input = Input(shape=(4,84,84))
+        #l_input = Input(shape=(14,))
+        l_input = Input(shape=(14)) 
         fltn = Dense(512, activation='relu', name="in"+str(self.num))(l_input)
 
         v = Dense(512, activation='relu', name="dense_v1"+str(self.num))(fltn)
@@ -2176,132 +1797,10 @@ class Learner:
 
 # learner EOF
 
+------------------------------------
 
 #!/usr/bin/env python
-
 # -*- coding: utf-8 -*-
-class load:
-    def __init__(self,version):
-        #全体に対して正規化してる(1024じゃなくて、取得した値の最大値)
-
-        if version == 4:
-            npx1 = np.loadtxt('v4\\1.csv',delimiter=",")
-            npx2 = np.loadtxt('v4\\2.csv',delimiter=",")
-            npx3 = np.loadtxt('v4\\3.csv',delimiter=",")
-            npx4 = np.loadtxt('v4\\4.csv',delimiter=",")
-            npx_test = np.loadtxt('v4\\5.csv',delimiter=",")
-        elif version == 3:
-            npx1 = np.loadtxt('v3\\1.csv',delimiter=",")
-            npx2 = np.loadtxt('v3\\2.csv',delimiter=",")
-            npx3 = np.loadtxt('v3\\3.csv',delimiter=",")
-            npx4 = np.loadtxt('v3\\4.csv',delimiter=",")
-            npx_test = np.loadtxt('v3\\5.csv',delimiter=",")
-
-        npx = []
-        npx.extend(npx1)
-        npx.extend(npx2)
-        npx.extend(npx3)
-        npx.extend(npx4)
-        self.maze_list = np.reshape(npx,[-1,self.width,self.height,self.channel])
-
-        testl1 = self.maze_list[0]
-        testl2 = self.maze_list[1]
-
-        self.test_list = np.reshape(npx_test,[-1,self.width,self.height,self.channel])
-
-    def getData(isTest=False):
-         if isTest == True:
-            return self.test_list
-         else:
-            return self.maze_list
-
-
-
-
-import glob
-import os
-from datetime import datetime
-import pandas as pd
-
-class csv_concatter():
-    def __init__(self, capacity):
-        SOURCE_DIR = "C:\\Development\\"
-
-        log_files = glob.glob(SOURCE_DIR + "\\*.csv")
-
-        progress = 0
-
-        csv_list = []
-
-        for log_file in log_files:
-            if progress % 10 == 0:
-                print(str(progress) + "/" + str(len(log_files)))
-            progress += 1
-
-            df = pd.read_csv(log_file, engine='python')
-            csv_list.append(df)
-
-        df = pd.concat(csv_list)
-
-        df.to_csv(SOURCE_DIR + "\\concate.csv", index = False, encoding='utf-8')
-
-import random
-import shutil
-
-class file_splt():
-    def __init__(self):
-        SOURCE_DIR = "C:\\Development\\source\\"
-        TRAIN_DIR = "C:\\Development\\dest\\train\\"
-        TRAIN_VAL_DIR = "C:\\Development\\dest\\train_val\\"
-        TEST_DIR = "C:\\Development\\dest\\test\\"
-
-        os.makedirs(TRAIN_DIR, exist_ok = True)
-        os.makedirs(TRAIN_VAL_DIR, exist_ok = True)
-        os.makedirs(TEST_DIR, exist_ok = True)
-
-        image_files = glob.glob(SOURCE_DIR + "*.csv")
-        random.shuffle(image_files)
-
-        progress = 0
-
-        train_len = int(len(image_files) * 0.8)
-        for i in range(train_len):
-            shutil.move(image_files[i], TRAIN_DIR)
-    
-            progress += 1
-            if (progress % 100 == 0):
-                print(str(progress) + "/" + str(len(image_files)))
-
-        val_len = int((len(image_files) - train_len) / 2)
-        for i in range(train_len, train_len + val_len):
-            shutil.move(image_files[i], TRAIN_VAL_DIR)
-
-            progress += 1
-            if (progress % 100 == 0):
-                print(str(progress) + "/" + str(len(image_files)))
-
-        for i in range(train_len + val_len, len(image_files)):
-            shutil.move(image_files[i], TEST_DIR)
-
-            progress += 1
-            if (progress % 100 == 0):
-                print(str(progress) + "/" + str(len(image_files)))
-
-        print("end")
-
-# loadData EOF
-
-
-
-#
-
-#   This is cited from
-
-#       https://github.com/jaromiru/AI-blog/blob/master/SumTree.py
-
-#
-
-
 
 import numpy as np
 
@@ -2418,9 +1917,10 @@ class SumTree:
 # sumtree EOF
 
 
+---------------------------------
+
 
 #!/usr/bin/env python
-
 # -*- coding: utf-8 -*-
 
 
@@ -2456,6 +1956,10 @@ class Agent:
                  args,
 
                  sess,
+
+                 tData,
+
+                 vData,
 
                  #action_interval=4,
                  action_interval = 0,
@@ -2503,7 +2007,8 @@ class Agent:
         self.num = 0
 
         # 環境の作成
-        self.env = envi.make(args.env_name)
+        dummy = bias()
+        self.env = dummy.make(tData, vData, args.env_name)
 
         self.num_actions = 5 #self.env.action_space.n
 
@@ -2511,7 +2016,8 @@ class Agent:
 
         self.repeated_action = 0
 
-
+        self.tData = tData
+        self.vData = vData
 
         with tf.variable_scope("learner_parameters", reuse=True):
 
@@ -2581,7 +2087,8 @@ class Agent:
 
 
     def build_network(self):
-        l_input = Input(shape=(14,7))
+        #l_input = Input(shape=(14,))
+        l_input = Input(shape=(14)) 
         fltn = Dense(512, activation='relu', name="in"+str(self.num))(l_input)
 
         v = Dense(512, activation='relu', name="dense_v1"+str(self.num))(fltn)
@@ -2684,14 +2191,11 @@ class Agent:
 
 # test_agt EOF
 
-
+---------------------------------
 
 
 #!/usr/bin/env python
-
 # -*- coding: utf-8 -*-
-
-
 
 import os
 
@@ -2720,29 +2224,27 @@ from learner import Learner
 
 
 
-def actor_work(args, queues, num):
+def actor_work(args, queues, num, tData, vData):
 
     # with tf.device('/cpu:0'):
 
     sess = tf.InteractiveSession()
 
-    actor = Actor(args, queues, num, sess, param_copy_interval=2000, send_size=200)
+    actor = Actor(args, queues, num, sess, tData, vData, param_copy_interval=2000, send_size=200)
 
     actor.run()
 
 
 
-def leaner_work(args, queues):
+def leaner_work(args, queues, tData, vData):
 
     # with tf.device('/gpu:0'):
 
     sess = tf.InteractiveSession()
 
-    leaner = Learner(args, queues, sess, batch_size=126)
+    leaner = Learner(args, queues, sess, tData, vData, batch_size=126)
 
     leaner.run()
-
-
 
 
 
@@ -2750,7 +2252,8 @@ def leaner_work(args, queues):
 
 if __name__ == '__main__':
 
-    data = loadData.load()
+    ld = load()
+    tData, vData = ld.getAllData()
 
     parser = argparse.ArgumentParser()
 
@@ -2787,27 +2290,33 @@ if __name__ == '__main__':
 
     parser.add_argument('--gamma', type=float, default=0.99, help='discount factor')
 
-
+    #引数として与えたい
+    #parser.add_argument('--data', type=float, default=allData, help='loadData')
 
     args = parser.parse_args()
 
 
 
     if args.network_path == 0:
-
         args.network_path = 'saved_networks/' + args.env_name
 
     if not args.load:
+        #assert not os.path.exists('saved_networks/'+args.env_name), 'Saved network already exists.'
+        tmp = 0
+        while(True):
+            if os.path.exists('saved_networks' + str(tmp) + '/'+args.env_name):
+                args.network_path = 'saved_networks' + str(tmp) + '/' + args.env_name
+            else:
+                args.network_path = 'saved_networks' + str(tmp) + '/' + args.env_name
+                break
+            tmp = tmp + 1
 
-        assert not os.path.exists('saved_networks/'+args.env_name), 'Saved network already exists.'
 
     if not os.path.exists(args.network_path):
-
         os.makedirs(args.network_path)
 
     
     if args.train:
-
         assert not os.path.exists(args.env_name+'_output.txt'), 'Output file already exists. Change file name.'
 
 
@@ -2820,13 +2329,13 @@ if __name__ == '__main__':
 
         param_queue = mp.Queue(args.num_actors)
 
-        ps = [mp.Process(target=leaner_work, args=(args, (transition_queue, param_queue)))]
+        ps = [mp.Process(target=leaner_work, args=(args, (transition_queue, param_queue), tData, vData))]
 
 
 
         for i in range(args.num_actors):
 
-            ps.append(mp.Process(target=actor_work, args=(args, (transition_queue, param_queue), i)))
+            ps.append(mp.Process(target=actor_work, args=(args, (transition_queue, param_queue), i, tData,vData)))
 
 
 
@@ -2852,7 +2361,9 @@ if __name__ == '__main__':
         # データのロード
 
         # 環境の作成 & resetも行われる
-        env = envi.make(args.env_name)
+        # 環境の作成
+        bi = bias()
+        env = bi.make(tData, vData, args.env_name)
 
         # 指定のディレクトリにビデオを保存する環境のラップクラス
         # force=True：以前のモニタファイルを自動的にクリア
@@ -2860,7 +2371,7 @@ if __name__ == '__main__':
 
         sess = tf.InteractiveSession()
 
-        agent = Agent(args, sess)
+        agent = Agent(args, sess, tData, vData)
 
         t = 0
 
@@ -2877,7 +2388,11 @@ if __name__ == '__main__':
 
                 last_observation = observation
 
-                observation, _, _, _ = env.step(0)  # Do nothing
+                rand_act = random.randint(0,4)
+                sel_act_vec = np.zeros(5)
+                sel_act_vec[rand_act] = 1
+                observation, _, _, _ = env.step(sel_act_vec)    #ランダムに変更
+                #observation, _, _, _ = env.step(0)  # Do nothing → 時間で変化するわけではないため不要
 
             state = agent.get_initial_state(observation, last_observation)
 
@@ -2914,3 +2429,71 @@ if __name__ == '__main__':
             t = 0
 
 # main EOF
+
+
+-----------------------------
+
+
+#import matplotlib.pyplot
+
+#x = [1, 2, 3, 4, 5]
+#y = [2, 3, 5, 7, 8]
+
+#matplotlib.pyplot.plot( x, y )
+#matplotlib.pyplot.show()
+
+
+
+ld = load(2)
+tData, vData = ld.getAllData()
+
+print(tData)
+print(vData)
+
+#使い方
+t = test()
+tmp = t.make(tData,vData, "testen")
+
+
+act_n = t.make(tData, vData, args.env_name).action_space
+print('act_n:' + str(act_n))
+print("make comp")
+
+for q in range(20):
+    obs = tmp.reset()
+    print('env' + str(q) +':start')
+    print(obs)
+
+    for i in range(20):
+        #print(',sweep' + str(i) + ':start')
+        # 最初からerror状態を作りたい
+
+        rand_act = random.randint(0,4)
+        sel_act_vec = np.zeros(5)
+        sel_act_vec[rand_act] = 1
+        print('sweep' + str(i) + ':selected is:' + str(rand_act))
+        s,r,d = tmp.step(sel_act_vec)
+
+        eps_per_render = round(20/5,0)
+        if q % eps_per_render == 0:
+            tmp.render(q,i)
+
+        print(s)
+        #print('r=:' + str(r))
+        #print(d)
+        #print(',sweep' + str(i) + ':complete')
+        
+        if d == True:
+            if r > 0:
+                print(',sweep' + str(i) + ':s')
+            else:
+                print(',sweep' + str(i) + ':f')
+            print('_')
+            break
+
+    print('env' + str(q) + ':complete')
+    print('_')
+#st = test.nstep(t,)
+
+# sample EOF
+#     
