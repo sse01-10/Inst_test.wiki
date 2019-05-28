@@ -8,7 +8,7 @@ import os
 import sys
 import random
 import numpy as np
-import matplotlib.pyplot as plt
+import jisc.public@matplotlib.pyplot as plt
 
 class bias(object):
     def make(self, tData, vData, env_name=""):
