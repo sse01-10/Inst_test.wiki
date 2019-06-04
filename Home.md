@@ -1,2224 +1,11991 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-#act start
-
-from envi import bias
-
-import random
-
-import numpy as np
-
-import tensorflow as tf
-
-from collections import deque
-
-from skimage.color import rgb2gray
-
-from skimage.transform import resize
-
-from keras.models import Model
-
-from keras.layers import Conv2D, Flatten, Dense, Input, Lambda, concatenate
-
-from keras import backend as K
-
-import time
-
-
-
-class Actor:
-
-    def __init__(self,
-
-                 args,
-
-                 queues,
-
-                 number,
-
-                 sess,
-
-                 tData,
-
-                 vData,
-
-                 param_copy_interval=400,
-
-                 send_size=50,                  # Send () transition to shared queue in a time.
-
-                 #action_interval=4,
-                 action_interval=1,
-
-                 #no_op_steps=30,                # Maximum number of "do nothing" actions to be performed by the agent at the start of an episode
-                 no_op_steps=0,
-
-
-                 epsilon=0.4,
-
-                 alpha=7,
-
-                 anealing=False,
-
-                 no_anealing_steps=20000,
-
-                 anealing_steps=1000000,
-
-                 initial_epsilon=1.0,
-
-                 final_epsilon=0.1):
-
-
-
-        self.queue = queues[0]
-
-        self.param_queue = queues[1]
-
-        self.env_name = args.env_name
-
-        self.num_episodes = args.num_episodes
-
-        self.num_actors = args.num_actors
-
-        self.frame_width = args.frame_width
-
-        self.frame_height = args.frame_height
-
-        self.state_length = args.state_length
-
-        self.n_step = args.n_step
-
-        self.gamma = args.gamma
-
-        self.gamma_n = self.gamma**self.n_step
-
-        self.state_size = args.state_size
-
-        self.param_copy_interval = param_copy_interval
-
-        self.send_size = send_size
-
-        self.action_interval = action_interval
-
-        self.no_op_steps = no_op_steps
-
-        self.epsilon = epsilon
-
-        self.alpha = alpha
-
-        self.reward_clipping = args.reward_clipping
-
-        self.anealing = anealing
-
-        self.no_anealing_steps = no_anealing_steps
-
-        self.anealing_steps = anealing_steps
-
-        self.network_path = args.network_path
-
-        self.step_limit = args.step_limit
-
-
-        # 環境の作成
-        dummy = bias()
-        self.env = dummy.make(tData, vData, args.env_name)
-
-        dummy_2 = bias()
-        self.test_env = dummy.make(tData, vData, args.env_name + 'test')
-
-        print('create env')
-
-        self.num = number
-
-        self.num_actions = 5 #self.env.action_space.n
-
-
-
-        self.t = 0
-
-        self.repeated_action = 0
-
-
-
-        self.total_reward = 0
-
-        self.total_q_max = 0
-
-        self.total_loss = 0
-
-        self.duration = 0
-
-        self.episode = 0
-
-
-        
-        if not self.anealing:
-
-            self.epsilon = self.epsilon **(1+(self.num/(self.num_actors-1))*self.alpha) if self.num_actors != 1 else self.epsilon
-
-        else:
-
-            self.epsilon = initial_epsilon
-
-            self.epsilon_step = (initial_epsilon - final_epsilon)/ anealing_steps
-
-
-
-
-
-
-
-        self.local_memory = deque(maxlen=self.send_size*2)
-
-        self.buffer = []
-
-        self.R = 0
-
-
-
-        # with tf.device("/cpu:0"):
-        print('act test state_size:' + str(self.state_size))
-
-        print('process actor' + str(self.num) + 'build m net start')
-        self.s, self.q_values, q_network = self.build_network()
-        print('process actor' + str(self.num) + 'build m net comp')
-
-        self.q_network_weights = self.bubble_sort_parameters(q_network.trainable_weights)
-
-
-        print('process actor' + str(self.num) + 'build t net start')
-        self.st, self.target_q_values, target_network = self.build_network()
-        print('process actor' + str(self.num) + 'build t net comp')
-        self.target_network_weights = self.bubble_sort_parameters(target_network.trainable_weights)
-
-
-
-        self.a, self.y, self.q, self.error = self.td_error_op()
-
-        print('process actor' + str(self.num) + '1')
-
-        learner_params = self.param_queue.get()
-
-        shapes = self.get_params_shape(learner_params)
-
-        print('process actor' + str(self.num) + '2')
-
-        self.ph_list = [tf.placeholder(tf.float32, shape=shapes[i]) for i in range(len(shapes))]
-
-        self.target_ph_list = [tf.placeholder(tf.float32, shape=shapes[i]) for i in range(len(shapes))]
-
-        self.obtain_q_parameters = [self.q_network_weights[i].assign(self.ph_list[i]) for i in range(len(self.q_network_weights))]
-
-        self.obtain_target_parameters = [self.target_network_weights[i].assign(self.target_ph_list[i]) for i in range(len(self.target_network_weights))]
-
-
-        print('process actor' + str(self.num) + '3')
-        self.sess = sess
-
-
-
-        self.sess.run(tf.global_variables_initializer())
-
-        print('process actor' + str(self.num) + '4')
-
-        self.sess.run([self.obtain_q_parameters,self.obtain_target_parameters],
-                      feed_dict=self.create_feed_dict(learner_params))
-
-        print('process actor' + str(self.num) + '5')
-
-    def create_feed_dict(self, learner_params):
-
-        feed_dict = {}
-
-        for i in range(len(learner_params[0])):
-
-            feed_dict[self.ph_list[i]] = learner_params[0][i]
-
-            feed_dict[self.target_ph_list[i]] = learner_params[1][i]
-
-        return feed_dict
-
-
-
-
-
-    def get_params_shape(self, learner_params):
-
-        shapes = []
-
-        for p in learner_params[0]:
-
-            shapes.append(p.shape)
-
-        return shapes
-
-
-
-    def bubble_sort_parameters(self, arr):
-
-        change = True
-
-        while change:
-
-            change = False
-
-            for i in range(len(arr) - 1):
-
-                if arr[i].name > arr[i + 1].name:
-
-                    arr[i], arr[i + 1] = arr[i + 1], arr[i]
-
-                    change = True
-
-        return arr
-
-
-
-
-
-    def td_error_op(self):
-
-        a = tf.placeholder(tf.int64, [None])
-
-        y = tf.placeholder(tf.float32, [None])
-
-        q = tf.placeholder(tf.float32, [None,None])
-
-        #w = tf.placeholder(tf.float32, [None])
-
-
-
-        # Convert action to one hot vector. shape=(BATCH_SIZE, num_actions)
-
-        a_one_hot = tf.one_hot(a, self.num_actions, 1.0, 0.0)
-
-        # shape = (BATCH_SIZE,)
-
-        q_value = tf.reduce_sum(tf.multiply(q, a_one_hot), reduction_indices=1)
-
-
-
-        # Clip the error, the loss is quadratic when the error is in (-1, 1), and linear outside of that region
-
-        error = tf.abs(y - q_value)
-
-
-
-        return a, y, q, error
-
-
-        #tensorflow.python.framework.errors_impl.InvalidArgumentError: 
-        #1,4,12
-        #ValueError：Dimensions must be equal, but are 4 and 0 for 'lambda_1/add' (op: 'Add') with input shapes: [?,4,6,1], [?,0,4,6].
-        #12,4,
-        #ValueError: Dimensions must be equal, but are 6 and 11 for 'learner_parameters/lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,11,6].
-        #4,12
-        #ValueError: Dimensions must be equal, but are 6 and 3 for 'lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,3,6].
-
-    def build_network(self):
-        #つまり、input shapeの順番はchannel last(None, データサイズ, 変数の種類数)が正しいのではないかと思います。
-        #l_input = Input(shape=(4,84,84))
-        #l_input = Input(shape=(14,))
-
-        l_input = Input(shape=(None,4,12)) 
-        print('process actor' + str(self.num) + 'input shape define comp')
-
-        fltn = Dense(128, activation='relu', name="in")(l_input)
-        print('process actor' + str(self.num) + 'dense in_ comp')
-
-        v = Dense(128, activation='relu', name="dense_v1")(fltn)
-        print('process actor' + str(self.num) + 'dense_v1 comp')
-
-        v = Dense(1, name="dense_v2")(v)
-        print('process actor' + str(self.num) + 'dense_v2 comp')
-
-        adv = Dense(128, activation='relu', name="dense_adv1")(fltn)
-        print('process actor' + str(self.num) + 'dense_adv1 comp')
-
-        adv = Dense(self.num_actions, name="dense_adv2")(adv)
-        print('process actor' + str(self.num) + 'dense_adv2 comp')
-
-        y = concatenate([v,adv])
-        print('process actor' + str(self.num) + 'concatenate comp')
-
-        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        print(l_output)
-        print('process actor' + str(self.num) + 'Lambda comp')
-        # disable comma
-        #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions))(y)
-        model = Model(input=l_input,output=l_output)
-        print('process actor' + str(self.num) + 'model generate comp')
-
-        #今までは、[None, self.state_size]でうまくいっていた
-        s = tf.placeholder(tf.float32, [None, self.state_length, self.state_size])
-        print('process actor' + str(self.num) + 'define placeholder comp')
-        #s = tf.placeholder(tf.float32, [None, self.state_length, self.frame_width, self.frame_height])
-        q_values = model(s)
-        print('process actor' + str(self.num) + 'set placeholder comp')
-
-        return s, q_values, model
-
-        #original
-        #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        #model = Model(input=l_input,output=l_output)
-        #s = tf.placeholder(tf.float32, [None, self.state_length, self.frame_width, self.frame_height])
-
-
-
-    def preprocess(self, observation, last_observation):
-        #関数内だから大丈夫だと思うが、念のため
-        processed_observation = np.array(observation[2:])
-
-        return np.reshape(processed_observation, (1,self.state_size))        #return np.reshape(processed_observation, (1, self.frame_width, self.frame_height))
-
-
-    def get_action_and_q(self, state):
-
-        action = self.repeated_action
-
-        q = self.q_values.eval(feed_dict={self.s: [np.float32(state)]}, session=self.sess)
-        #action_interval = 1なのですべてtrue
-        if self.t % self.action_interval == 0:
-
-            if self.epsilon >= random.random():
-
-                action = random.randrange(self.num_actions)
-
-            else:
-
-                action = np.argmax(q[0])
-
-            self.repeated_action = action
-
-        return action, q[0]
-
-
-    def get_initial_state(self, observation, last_observation):
-        #関数内だから大丈夫だと思うが、念のため
-        #2次元の場合の[2:]は意味合いが違う。
-        processed_observation = np.array(observation[2:])
-
-        #次元数を合わせるため同じものを4回並べる
-        state = [processed_observation for _ in range(self.state_length)]
-
-        return np.stack(state, axis=0)
-
-
-    def get_action_at_test(self, state):
-
-        action = self.repeated_action
-
-        if self.t % self.action_interval == 0:
-
-            if random.random() <= 0.05:
-
-                action = random.randrange(self.num_actions)
-
-            else:
-                action = np.argmax(self.q_values.eval(feed_dict={self.s: [np.float32(state)]}))
-
-            self.repeated_action = action
-
-        self.t += 1
-
-        return action
-
-
-
-    def get_sample(self, n):
-
-        s, a, _, _, _, q = self.buffer[0]
-
-        _, _, _, s_, done, q_ = self.buffer[n-1]
-
-        return s, a, self.R, s_, done, q, q_
-
-
-    #デバッグ用、特定の方向（※テスト時に差分が計算できているかチェックする。）
-    #ループの都合上、yがmax→minに突然切り替わるが、全部がきちんと見れている必要はない。
-    def getAllQvaluesforDebug(self, episode, best_only = False):
-        self.test_env.reset()
-        
-        for _ in range(4):       
-            last_observation = observation
-            observation, _, _, _ = self.env.step(4)  # Do nothing
-
-        state = self.get_initial_state(observation, last_observation)
-
-        with open(self.env_name + '\act=' + str(self.num) + '_debug.csv','a') as fs:
-            fs.write('=============================start====================================== \n')
-            fs.write('episode=,' + str(episode) + ',debug start\n')
-            for x in range(self.frame_width):
-                for y in range(self.frame_height):
-                    #actは決まっているのでdegを設定する
-                    observation, reward_ori, terminal, _ = self.test_env.SetDebugDeg(x,y)
-
-                    processed_observation = self.preprocess(observation, last_observation)
-
-                    next_state = np.append(state[1:, :], processed_observation, axis=0)
-
-                    actions = self.q_values.eval(feed_dict={self.s: [np.float32(state)]})
-
-                    if best_only == True:
-                        fs.write(',' + str(x) + ',' + str(y) + '=,' + str(np.argmax(actions)))
-                    else:
-                        fs.write(',' + str(x) + ',' + str(y) + '=,' + str(actions))
-
-                    state = next_state
-            fs.write('==============================complete===================================== \n')
-
-
-
-    def run(self):# , server):
-        eps_per_render = round(self.num_episodes/100,0)
-        print('process actor' + str(self.num) + 'train start')
-        for i in range(self.num_episodes):
-
-            if i % eps_per_render == 0:
-                self.getAllQvaluesforDebug(self, i, best_only = False)
-
-            terminal = False
-
-            observation = self.env.reset()
-            last_observation = observation
-            for _ in range(4):
-
-                last_observation = observation
-
-                observation, _, _, _ = self.env.step(4)  # Do nothing
-
-            state = self.get_initial_state(observation, last_observation)
-
-            start = time.time()
-
-            steps = 0
-            while not terminal:
-
-                last_observation = observation
-
-                action, q = self.get_action_and_q(state)
-
-                #デバッグ用(マルチスレッド上では動かないかもしれない)
-                if i % eps_per_render == 0:
-                    self.env.render(i,steps, self.network_path + '_act_' + str(self.num) + '_train.txt' ,self.num)
-
-                observation, reward_ori, terminal, _ = self.env.step(action)
-                steps += 1
-
-                #ひたすら動作し続ける場合はここで落とす
-                if self.step_limit != 0:
-                    if self.step_limit < steps:
-                        terminal = True
-                        reward_ori = -1
-
-                reward = reward_ori
-                if self.reward_clipping:
-                    reward = np.sign(reward_ori)
-                                        
-                processed_observation = self.preprocess(observation, last_observation)
-
-                next_state = np.append(state[1:, :], processed_observation, axis=0)
-
-                #debug
-                print('process actor' + str(self.num) + 'next_state=' + str(next_state))
-                #next_state = np.append(state[1:, :, :], processed_observation, axis=0)
-
-                self.buffer.append((state, action, reward, next_state, terminal, q))
-
-                self.R = round((self.R + reward * self.gamma_n) / self.gamma,3)
-
-
-                # n-step transition
-                if terminal:      # terminal state
-
-                    while len(self.buffer) > 0:
-
-                        n = len(self.buffer)
-
-                        s, a, r, s_, done, q, q_ =  self.get_sample(n)
-
-                        self.local_memory.append((s, a, r, s_, done, q, q_))
-
-                        self.R = round((self.R - self.buffer[0][2]) / self.gamma,3)
-
-                        self.buffer.pop(0)
-
-                    self.R = 0
-
-
-                if len(self.buffer) >= self.n_step:
-
-                    s, a, r, s_, done, q, q_ = self.get_sample(self.n_step)
-
-                    self.local_memory.append((s, a, r, s_, done, q, q_))
-
-                    self.R = self.R - self.buffer[0][2]
-
-                    self.buffer.pop(0)
-
-
-                # Add experience and priority to remote memory
-
-                if len(self.local_memory) > self.send_size:
-
-                    state_batch = []
-
-                    action_batch = []
-
-                    reward_batch = []
-
-                    next_state_batch = []
-
-                    terminal_batch = []
-
-                    q_batch = []
-
-                    qn_batch = []
-
-
-                    for _ in range(self.send_size):
-
-                        data = self.local_memory.popleft()
-
-                        state_batch.append(data[0])
-
-                        action_batch.append(data[1])
-
-                        reward_batch.append(data[2])
-
-                        #shape = (BATCH_SIZE, 4, 32, 32)
-
-                        next_state_batch.append(data[3])
-
-                        terminal_batch.append(data[4])
-
-                        q_batch.append(data[5])
-
-                        qn_batch.append(data[6])
-
-
-                    #remote_memory.extend(send)
-
-                    terminal_batch = np.array(terminal_batch) + 0
-
-                    # shape = (BATCH_SIZE, num_actions)
-                    target_q_values_batch = self.target_q_values.eval(feed_dict={self.st: np.float32(np.array(next_state_batch))}, session=self.sess)
-
-                    # DDQN
-                    actions = np.argmax(qn_batch, axis=1)
-
-                    target_q_values_batch = np.array([target_q_values_batch[i][action] for i, action in enumerate(actions)])
-
-                    # shape = (BATCH_SIZE,)
-                    y_batch = reward_batch + (1 - terminal_batch) * self.gamma_n * target_q_values_batch
-
-
-
-                    error_batch = self.error.eval(feed_dict={
-                        self.s: np.float32(np.array(state_batch)),
-
-                        self.a: action_batch,
-
-                        self.q: q_batch,
-
-                        self.y: y_batch
-
-                    }, session=self.sess)
-
-
-
-                    send = [(state_batch[i],action_batch[i],reward_batch[i],next_state_batch[i],terminal_batch[i]) for i in range(self.send_size)]
-
-                    self.queue.put((send,error_batch))
-
-                #update state
-                state = next_state
-
-                self.t += 1
-
-                if self.t % self.param_copy_interval == 0:
-
-                    while self.param_queue.empty():
-
-                        print('Actor {} is wainting for learner params coming'.format(self.num))
-
-                        time.sleep(4)
-
-                    learner_params = self.param_queue.get()
-
-                    self.sess.run([self.obtain_q_parameters,self.obtain_target_parameters],
-                                  feed_dict=self.create_feed_dict(learner_params))
-
-
-
-                if self.anealing and self.anealing_steps + self.no_anealing_steps > self.t >= self.no_anealing_steps:
-
-                    self.epsilon -= self.epsilon_step
-
-
-
-                self.total_reward += reward_ori
-                self.total_q_max += np.max(self.q_values.eval(feed_dict={self.s: [np.float32(state)]}, session=self.sess))
-
-                self.duration += 1
-
-
-            elapsed = time.time() - start
-
-
-
-            text = 'EPISODE: {0:6d} / ACTOR: {1:3d} / TOTAL_STEPS: {2:8d} / STEPS: {3:5d} / EPSILON: {4:.5f} / TOTAL_REWARD: {5:3.0f} / MAX_Q_AVG: {6:2.4f} / STEPS_PER_SECOND: {7:.1f}'.format(
-
-                self.episode + 1, self.num, self.t, self.duration, self.epsilon,
-
-                self.total_reward, self.total_q_max / float(self.duration),
-
-                self.duration/elapsed)
-
-
-            print(text)
-
-
-            with open(self.env_name+'_output.txt','a') as f:
-
-                f.write(text+"\n")
-
-
-            self.total_reward = 0
-
-            self.total_q_max = 0
-
-            self.total_loss = 0
-
-            self.duration = 0
-
-            self.episode += 1
-
-
-
-        print("Actor", self.num, "is Over.")
-
-        time.sleep(0.5)
-
-
-# act EOF
-
----------------------------------------------------------------
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-#env start
-
-from PIL import Image
-import os
-import sys
-import random
-import numpy as np
-import matplotlib.pyplot as plt
-
-class bias(object):
-    def make(self, tData, vData, env_name=""):
-        self.env_name = env_name
-        self.width = 15
-        self.height = 8
-        self.channel = 6
-        self.additionalChannel = 6
-        self.index_teacher = 5
-        self.field_all = []
-        self.field = []
-        self.test_fields = []
-        self.renderData = []
-        self.reward = 0
-        self.done = False
-        self.action_space = 5
-
-        self.currentState = []
-        self.threshold = 0.995
-        self.currentMax = 0
-        self.currentTarget = []
-        self.oldState = []
-        self.is_overRange = False
-        
-        self.reward_out_range = -1
-        self.reward_continue = 0
-        self.reward_complete = 1
-        self.history = []
-
-        self.field_all = np.array(tData) #np.reshape(npx,[-1,self.width,self.height,self.channel])
-        self.test_fields = np.array(vData) #np.reshape(npx_test,[-1,self.width,self.height,self.channel])
-
-        self.reset()
-
-        return self
-
-    def reset(self,isTest=False):
-        self.is_overRange = False
-        self.done = False
-        self.history = []
-
-        if isTest == True:
-            self.field = np.array(self.test_fields[random.randint(0,len(self.test_fields) - 1)])
-        else:
-            index = random.randint(0,len(self.field_all) - 1)
-            #print('selectedIndex:' + str(index))
-            self.field = np.array(self.field_all[index])
-
-        x = random.randint(0,self.width - 1)
-        y = random.randint(0,self.height - 1)
-        # ch0~4
-        self.currentTarget = []
-        self.currentState = []
-        self.currentState.append(x)
-        self.currentState.append(y)
-        
-        for i in self.field[x,y]:
-            self.currentState.append(i)
-
-        #前回との差分を追加(centerも入れる。)
-        for j in range(self.additionalChannel):
-            self.currentState.append(0)
-        self.oldState = np.array(self.currentState)
-
-        #thresholdの設定
-        self.set_threashold()
-
-        return self.currentState
-
-
-    def set_threashold(self, point=None):
-        #全行表示する場合
-        #np.set_printoptions(threshold=np.inf)
-
-        disp = []
-        tmpMax = 0.0
-        self.currentMax = 0.0
-        for y in range(self.height):
-            x_list = []
-            for x in range(self.width):
-                x_list.append(self.field[x,y,self.index_teacher])
-            tmpMax = max(x_list)
-            if tmpMax > self.currentMax:
-                self.currentMax = tmpMax
-
-        self.threshold = self.currentMax * 0.995
-
-        #set targetList
-        for y in range(self.height):
-            x_list = []
-            for x in range(self.width):
-                a = self.field[x,y,self.channel - 1]
-                if self.field[x,y,self.channel - 1] > self.threshold:
-                    x_list.append([x,y])
-            self.currentTarget.extend(x_list)
-
-
-
-    def render(self,episode, step, filePath='', number=0):
-        np.set_printoptions(threshold=np.inf,suppress=True)
-
-        self.renderData = np.array([['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#'],
-                       ['#','#','#','#','#','#','#','#']])
-
-        copy_currentTarget = []
-
-        for copy_currentTarget in self.currentTarget:
-            self.renderData[int(copy_currentTarget[0]),int(copy_currentTarget[1])] = 'o'
-
-        copy_history = []
-        for copy_history in self.history:
-            self.renderData[int(copy_history[0]),int(copy_history[1])] = copy_history[2]
-
-        self.renderData[int(self.currentState[0]),int(self.currentState[1])] = 'x'
-
-        with open(filePath,'a') as f:
-            f.write('actNumber:' + str(number) + ',episode:' + str(episode) + ',step:' + str(step) + '\n')
-            f.write(str(self.renderData) + '\n')
-
-        np.set_printoptions(threshold=1000,suppress=True)
-
-        return self.get_renderData()
-
-    def get_renderData(self):
-        return self.format_array()
-
-
-    def format_array(self):
-        n = len(self.renderData) - 1
-        ret = "FIELD_DATA_,"
-        for i, x in enumerate(self.renderData):
-            if i != 0:
-                ret += ' '
-            #ret += '['
-            ret += ', '.join(['{}'.format(xx) for xx in x])
-            #ret += ', '.join(['{: s}'.format(xx) for xx in x])
-            #ret += ']'
-            if i != n:
-                ret += '\n'
-        #ret += ']'
-        return ret
-
-
-
-    def get_reward(self):
-        reward = self.reward_continue
-        is_completed = False
-
-        #xとyを足すから+2
-        if self.currentState[self.index_teacher + 2] > self.threshold:
-            reward = self.reward_complete
-            is_completed = True
-
-        return reward, is_completed
-
-
-
-    def step(self, act):
-        tmpState = np.array(self.currentState)
-        dummy = 0
-
-        if self.is_overRange == True:
-            # print('out of range old')
-            self.reward = self.reward_out_range
-            self.done = True
-            return self.currentState, self.reward, self.done, dummy
-        
-        # range 判定必須
-        if act == 0:
-            tmp = [tmpState[0],tmpState[1],"↓"]
-            self.history.append(tmp)
-            tmpState[0] += 1
-
-        elif act == 1:
-            tmp = [tmpState[0],tmpState[1],"↑"]
-            self.history.append(tmp)
-            tmpState[0] -= 1
-        elif act == 2:
-            tmp = [tmpState[0],tmpState[1],"→"]
-            self.history.append(tmp)
-            tmpState[1] += 1
-        elif act == 3:
-            tmp = [tmpState[0],tmpState[1],"←"]
-            self.history.append(tmp)
-            tmpState[1] -= 1
-        elif act == 4:
-            tmpState[0] += 0
-            tmpState[1] += 0
-
-        # update後の値 0 < x < width , 0 < y < height
-        if tmpState[0] <= (self.width-1) and tmpState[0] >= 0 and tmpState[1] <= (self.height-1) and tmpState[1] >= 0:
-            self.is_overRange = False
-        else:
-            # print('out of range')
-            self.is_overRange = True
-            self.reward = self.reward_out_range
-            self.done = True
-            return self.currentState, self.reward, self.done, dummy
-
-        #ここで内部ステータスを更新する
-        nextState = np.zeros(14)
-        nextState[0] = tmpState[0]
-        nextState[1] = tmpState[1]
-        nextState[2:8] = np.array(self.field[int(tmpState[0]),int(tmpState[1])][0:6])
-
-        # 差分
-        nextState[8] = nextState[2] - tmpState[2]
-        nextState[9] = nextState[3] - tmpState[3]
-        nextState[10] = nextState[4] - tmpState[4]
-        nextState[11] = nextState[5] - tmpState[5]
-        nextState[12] = nextState[6] - tmpState[6]
-        nextState[13] = nextState[7] - tmpState[7]
-
-        self.oldState = np.array(self.currentState)
-        self.currentState = np.array(nextState)
-
-        self.reward, self.done = self.get_reward()
-
-        #例えば (0~12まで) self.currentState[:13], self.reward, self.done
-        return self.currentState, self.reward, self.done, dummy
-
-
-    #train中のそれぞれのactパラメータ確認用
-    def SetDebugDeg(self, x,y):
-        debugState = np.array(self.currentState)
-
-        nextState = np.zeros(14)
-        nextState[0] = x
-        nextState[1] = y
-        nextState[2:8] = np.array(self.field[int(x),int(y)][0:6])
-
-        nextState[8] = nextState[2] - debugState[2]
-        nextState[9] = nextState[3] - debugState[3]
-        nextState[10] = nextState[4] - debugState[4]
-        nextState[11] = nextState[5] - debugState[5]
-        nextState[12] = nextState[6] - debugState[6]
-        nextState[13] = nextState[7] - debugState[7] 
-
-        self.currentState = np.array(nextState)
-
-        self.reward, self.done = self.get_reward()
-
-        #例えば (0~12まで) self.currentState[:13], self.reward, self.done
-        return self.currentState, self.reward, self.done, dummy
-#env EOF
-
---------------------------------------------
-
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-#learner start
-
-import os
-
-from envi import bias
-
-import random
-
-import numpy as np
-
-import tensorflow as tf
-
-from collections import deque
-
-from keras.models import Model
-
-from keras.layers import Conv2D, Flatten, Dense, Input, Lambda, concatenate
-
-from keras import backend as K
-
-import time
-
-from sumtree import SumTree
-
-
-
-
-
-class Memory:   # stored as ( s, a, r, s_ ) in SumTree
-
-    e = 0.0
-
-    a = 0.6
-
-
-
-    def __init__(self, capacity):
-
-        self.tree = SumTree(capacity)
-
-        self.max_p = 1
-
-
-
-    def _getPriority(self, error):
-
-        return (error + self.e) ** self.a
-
-
-
-    def length(self):
-
-        return self.tree.write
-
-
-
-    def add(self, sample, error):
-
-        p = self._getPriority(error)
-
-        self.tree.add(p, sample)
-
-
-
-    def add_p(self, p, sample):
-
-        self.tree.add(p, sample)
-
-
-
-    def sample(self, n):
-
-        batch = []
-
-        idx_batch = []
-
-        segment = self.tree.total() / n
-
-
-
-        for i in range(n):
-
-            a = segment * i
-
-            b = segment * (i + 1)
-
-
-
-            s = random.uniform(a, b)
-
-            (idx, p, data) = self.tree.get(s)
-
-            batch.append(data)
-
-            idx_batch.append(idx)
-
-
-
-        return batch, idx_batch
-
-
-
-    def update(self, idx, error):
-
-        p = self._getPriority(error)
-
-        if p > self.max_p:
-
-            self.max_p = p
-
-        self.tree.update(idx, p)
-
-
-
-    def update_batch(self, idx_batch, error_batch):
-
-        p_batch = self._getPriority(error_batch)
-
-        if np.max(p_batch) > self.max_p:
-
-            self.max_p = np.max(p_batch)
-
-        self.tree.update_batch(idx_batch, p_batch)
-
-
-
-
-
-
-
-
-
-
-
-class Learner:
-
-    def __init__(self,
-
-                 args,
-
-                 queues,
-
-                 sess,
-
-                 tData,
-
-                 vData,
-
-                 #target_update_interval=2500,
-                 target_update_interval=1000,
-
-                 # memory_remove_interval=100,
-                 memory_remove_interval=50,
-                 batch_size=512,
-
-                 lr=0.00025/4,
-
-                 save_interval=1000,
-                 #save_interval=50000,
-
-                 print_interval=100,
-
-                 max_queue_no_added=2000
-
-                 ):
-
-
-
-        self.env_name = args.env_name
-
-        self.load = args.load
-
-        self.save_network_path = args.network_path
-
-        self.replay_memory_size = args.replay_memory_size
-
-        self.initial_memory_size = args.initial_memory_size
-
-        self.frame_width = args.frame_width
-
-        self.frame_height = args.frame_height
-
-        self.state_length = args.state_length
-
-        # self.n_step = args.n_step
-
-        # self.gamma = args.gamma
-
-        self.gamma_n = args.gamma**args.n_step
-
-        self.state_size = args.state_size
-
-        self.queue = queues[0]
-
-        self.param_queue = queues[1]
-
-        self.target_update_interval = target_update_interval
-
-        self.memory_remove_interval = memory_remove_interval
-
-        self.batch_size = batch_size
-
-        self.lr = lr
-
-        self.save_interval = save_interval
-
-        self.print_interval = print_interval
-
-        self.max_queue_no_added = max_queue_no_added
-
-        self.no_added_count = 0
-
-        self.step_limit = args.step_limit
-
-        self.remote_memory = Memory(self.replay_memory_size)
-
-        #tmp = bias()
-        #self.num_actions = tmp.make(tData, vData, args.env_name).action_space
-        self.num_actions = 5 #envi.make(args.env_name).action_space.n
-
-
-
-        self.t = 0
-
-        self.total_time = 0
-
-
-
-        self.queue_not_changed_count = 0
-
-
-
-        # Parameters used for summary
-
-        self.total_reward = 0
-
-        self.total_q_max = 0
-
-        self.total_loss = 0
-
-        self.duration = 0
-
-        self.episode = 0
-
-
-
-        self.start = 0
-
-        self.tData = tData
-        self.vData = vData
-
-        # with tf.device('/gpu:0'):
-        print('learner test state_size:' + str(self.state_size))
-        print('learner' + 'build m net start')
-        with tf.variable_scope("learner_parameters", reuse=True):
-            self.s, self.q_values, q_network = self.build_network()
-        print('learner' + 'build m net comp')
-
-        self.q_network_weights = self.bubble_sort_parameters(q_network.trainable_weights)
-        print('learner' + 'bubble sort m net comp')
-
-        # Create target network
-        print('learner' + 'build t net start')
-        with tf.variable_scope("learner_target_parameters", reuse=True):
-            self.st, self.target_q_values, target_network = self.build_network()
-        print('learner' + 'build t net comp')
-
-        self.target_network_weights = self.bubble_sort_parameters(target_network.trainable_weights)
-        print('learner' + 'bubble sort t net comp')
-
-        # Define target network update operation
-
-        self.update_target_network = [self.target_network_weights[i].assign(self.q_network_weights[i]) for i in range(len(self.target_network_weights))]
-        print('learner' + 'update t net comp')
-
-        # Define loss and gradient update operation
-        self.a, self.y, self.error_abs, self.loss, self.grad_update, self.gv, self.cl = self.build_training_op(self.q_network_weights)
-        print('learner' + 'loss and gradient op comp')
-
-        self.sess = sess
-
-        self.sess.run(tf.global_variables_initializer())
-        print('learner' + 'sess initialize comp')
-
-        with tf.device("/cpu:0"):
-
-            self.saver = tf.train.Saver(self.q_network_weights)
-
-
-
-        # Load network
-
-        if self.load:
-            self.load_network()
-
-        params = self.sess.run((self.q_network_weights, self.target_network_weights))
-
-        while not self.param_queue.full():
-
-            self.param_queue.put(params)
-
-        # Initialize target network
-
-        self.sess.run(self.update_target_network)
-
-    def bubble_sort_parameters(self, arr):
-
-        change = True
-
-        while change:
-
-            change = False
-
-            for i in range(len(arr) - 1):
-
-                if arr[i].name > arr[i + 1].name:
-
-                    arr[i], arr[i + 1] = arr[i + 1], arr[i]
-
-                    change = True
-
-        return arr
-
-        #tensorflow.python.framework.errors_impl.InvalidArgumentError: 
-        #1,4,12
-        #ValueError：Dimensions must be equal, but are 4 and 0 for 'lambda_1/add' (op: 'Add') with input shapes: [?,4,6,1], [?,0,4,6].
-        #12,4,
-        #ValueError: Dimensions must be equal, but are 6 and 11 for 'learner_parameters/lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,11,6].
-        #4,12
-        #ValueError: Dimensions must be equal, but are 6 and 3 for 'lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,3,6].
-
-    def build_network(self):
-        #つまり、input shapeの順番はchannel last(None, データサイズ, 変数の種類数)が正しいのではないかと思います。
-        #l_input = Input(shape=(4,84,84))
-        #l_input = Input(shape=(14,))
-
-        l_input = Input(shape=(None,4,12))
-        print('learner' + 'input shape define comp')
-
-        fltn = Dense(128, activation='relu', name="in_")(l_input)
-        print('learner' + 'dense in_ comp')
-
-        v = Dense(128, activation='relu', name="dense_v1_")(fltn)
-        print('learner' + 'dense_v1_ comp')
-
-        v = Dense(1, name="dense_v2_")(v)
-        print('learner' + 'dense_v2_ comp')
-
-        adv = Dense(128, activation='relu', name="dense_adv1_")(fltn)
-        print('learner' + 'dense_adv1_ comp')
-
-        adv = Dense(self.num_actions, name="dense_adv2_")(adv)
-        print('learner' + 'dense_adv2_ comp')
-        #print('learner' + 'dense_adv2_ comp',flush=True)
-
-        y = concatenate([v,adv])
-        print('learner' + 'concatenate comp')
-
-        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        print(l_output)
-        print('learner' + 'Lambda comp')
-        # disable comma
-        #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions))(y)
-        model = Model(input=l_input,output=l_output)
-        print('learner' + 'model generate comp')
-
-        s = tf.placeholder(tf.float32, [None, self.state_length, self.state_size])
-        print('learner' + 'define placeholder comp')
-        #s = tf.placeholder(tf.float32, [None, self.state_length, self.frame_width, self.frame_height])
-        q_values = model(s)
-        print('learner' + 'set placeholder comp')
-
-        return s, q_values, model
-
-
-
-    def huber_loss(self, x, delta=1.0):
-
-        return tf.where(
-
-            tf.abs(x) < delta,
-
-            tf.square(x) * 0.5,
-
-            delta * (tf.abs(x) - 0.5 * delta)
-
-        )
-
-
-
-
-
-    def build_training_op(self, q_network_weights):
-
-        a = tf.placeholder(tf.int64, [None])
-
-        y = tf.placeholder(tf.float32, [None])
-
-        #w = tf.placeholder(tf.float32, [None])
-
-
-
-        # Convert action to one hot vector. shape=(BATCH_SIZE, num_actions)
-
-        a_one_hot = tf.one_hot(a, self.num_actions, 1.0, 0.0)
-
-        # shape = (BATCH_SIZE,)
-
-        q_value = tf.reduce_sum(tf.multiply(self.q_values, a_one_hot), reduction_indices=1)
-
-
-
-        # Clip the error, the loss is quadratic when the error is in (-1, 1), and linear outside of that region
-
-        td_error = tf.stop_gradient(y) - q_value
-
-        errors = self.huber_loss(td_error)
-
-        loss = tf.reduce_mean(errors)
-
-
-
-        optimizer = tf.train.RMSPropOptimizer(self.lr, decay=0.95, epsilon=1.5e-7, centered=True)
-
-        grads_and_vars = optimizer.compute_gradients(loss, var_list=q_network_weights)
-
-        capped_gvs = [(grad if grad is None else tf.clip_by_norm(grad, clip_norm=40), var) for grad, var in grads_and_vars]
-
-        grad_update = optimizer.apply_gradients(capped_gvs)
-
-
-
-        return a, y, tf.abs(td_error), loss, grad_update ,grads_and_vars, capped_gvs
-
-
-
-    def load_network(self):
-
-        checkpoint = tf.train.get_checkpoint_state(self.save_network_path)
-
-        if checkpoint and checkpoint.model_checkpoint_path:
-
-            self.saver.restore(self.sess, checkpoint.model_checkpoint_path)
-
-            print('Successfully loaded: ' + checkpoint.model_checkpoint_path)
-
-        else:
-
-            print('Training new network...')
-
-
-
-
-
-
-
-    def run(self):#, server):
-
-
-
-        if self.remote_memory.length() < self.initial_memory_size:
-
-            print("Learner is Waiting... Replay memory have {} transitions".format(self.remote_memory.length()))
-
-
-
-            while not self.queue.empty():
-
-                t_error = self.queue.get()
-
-                for i in range(len(t_error[0])):
-
-                    self.remote_memory.add(t_error[0][i], t_error[1][i])
-
-
-
-            if not self.param_queue.full():
-
-                params = self.sess.run((self.q_network_weights, self.target_network_weights))
-
-                while not self.param_queue.full():
-
-                    self.param_queue.put(params)
-
-
-
-            time.sleep(4)
-
-            return self.run()
-
-
-
-        print("Learner Starts!")
-
-        while self.no_added_count < self.max_queue_no_added:
-
-            start = time.time()
-
-
-
-            state_batch = []
-
-            action_batch = []
-
-            reward_batch = []
-
-            next_state_batch = []
-
-            terminal_batch = []
-
-            w_batch = []
-
-
-
-
-
-            if self.queue.empty():
-
-                self.no_added_count += 1
-
-            else:
-
-                self.no_added_count = 0
-
-                while not self.queue.empty():
-
-                    t_error = self.queue.get()
-
-                    for i in range(len(t_error[0])):
-
-                        self.remote_memory.add(t_error[0][i], t_error[1][i])
-
-
-
-            if not self.param_queue.full():
-
-                params = self.sess.run((self.q_network_weights, self.target_network_weights))
-
-                while not self.param_queue.full():
-
-                    self.param_queue.put(params)
-
-
-
-
-
-            minibatch, idx_batch = self.remote_memory.sample(self.batch_size)
-
-
-
-            for data in minibatch:
-
-                state_batch.append(data[0])
-
-                action_batch.append(data[1])
-
-                reward_batch.append(data[2])
-
-                #shape = (BATCH_SIZE, 4, 32, 32)
-
-                next_state_batch.append(data[3])
-
-                terminal_batch.append(data[4])
-
-
-                self.total_q_max += np.max(self.q_values.eval(feed_dict={self.s: [np.float32(data[0])]},session=self.sess))
-
-
-
-            # Convert True to 1, False to 0
-
-            terminal_batch = np.array(terminal_batch) + 0
-
-            # shape = (BATCH_SIZE, num_actions)
-            target_q_values_batch = self.target_q_values.eval(feed_dict={self.st: np.float32(np.array(next_state_batch))}, session=self.sess)
-
-            # DDQN
-            actions = np.argmax(self.q_values.eval(feed_dict={self.s: np.float32(np.array(next_state_batch))}, session=self.sess), axis=1)
-
-            target_q_values_batch = np.array([target_q_values_batch[i][action] for i, action in enumerate(actions)])
-
-            # shape = (BATCH_SIZE,)
-
-            y_batch = reward_batch + (1 - terminal_batch) * self.gamma_n * target_q_values_batch
-
-
-
-
-
-            error_batch = self.error_abs.eval(feed_dict={
-                self.s: np.float32(np.array(state_batch)),
-
-                self.a: action_batch,
-
-                self.y: y_batch
-
-            }, session=self.sess)
-
-
-
-
-
-            loss, _ = self.sess.run([self.loss, self.grad_update], feed_dict={
-                self.s: np.float32(np.array(state_batch)),
-
-                self.a: action_batch,
-
-                self.y: y_batch
-
-                #self.w: w_batch
-
-            })
-
-            self.total_loss += loss
-
-            self.total_time += time.time() - start
-
-
-
-            # Memory update
-
-            [self.remote_memory.update(idx_batch[i],error_batch[i]) for i in range(len(idx_batch))]
-
-
-
-            self.t += 1
-
-
-
-            if self.t % self.print_interval == 0:
-
-                text_l = 'AVERAGE LOSS: {0:.5F} / AVG_MAX_Q: {1:2.4F} / LEARN PER SECOND: {2:.1F} / NUM LEARN: {3:5d}'.format(
-
-                    self.total_loss/self.print_interval, self.total_q_max/(self.print_interval*self.batch_size), self.print_interval/self.total_time, self.t)
-
-                print(text_l)
-
-                with open(self.env_name+'_output.txt','a') as f:
-
-                    f.write(text_l+"\n")
-
-                #print("Average Loss: ", self.total_loss/PRINT_LOSS_INTERVAL, " / Learn Per Second: ", PRINT_LOSS_INTERVAL/self.total_time, " / AVG_MAX_Q", self.total_q_max/(PRINT_LOSS_INTERVAL*BATCH_SIZE))
-
-                self.total_loss = 0
-
-                self.total_time = 0
-
-                self.total_q_max = 0
-
-
-
-            # Remove excess memory
-
-            # if self.t % self.memory_remove_interval == 0 and self.remote_memory.length() > self.replay_memory_size:
-
-            #     self.remote_memory.remove()
-
-
-
-            # Update target network
-
-            if self.t % self.target_update_interval == 0:
-
-                self.sess.run(self.update_target_network)
-
-
-
-            # Save network
-
-            if self.t % self.save_interval == 0:
-
-                if True:
-                    #original
-                    save_path = self.saver.save(self.sess, self.save_network_path , global_step=(self.t))
-                    print('Successfully saved: ' + save_path)
-
-                else:
-                    #ちゃんと保存できてなかったらこっちを試す
-                    json_string = model.to_json()
-                    open(self.save_network_path + 'learner.json', 'w').write(json_string)
-
-                    #save weight
-                    model.save_weights(self.save_network_path + 'learner.h5')
-
-
-        print("The Learning is Over.")
-
-        time.sleep(0.5)
-
-
-# learner EOF
-
-
----------------------------------------
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-# agent start
-
-from envi import bias
-
-import random
-
-import numpy as np
-
-import tensorflow as tf
-
-from collections import deque
-
-from skimage.color import rgb2gray
-
-from skimage.transform import resize
-
-from keras.models import Model
-
-from keras.layers import Conv2D, Flatten, Dense, Input, Lambda, concatenate
-
-from keras import backend as K
-
-import time
-
-
-
-class Agent:
-
-    def __init__(self,
-
-                 args,
-
-                 sess,
-
-                 tData,
-
-                 vData,
-
-                 #action_interval=4,
-                 action_interval = 1,
-
-                 no_op_steps=4,                # Maximum number of "do nothing" actions to be performed by the agent at the start of an episode
-
-                 test_epsilon=0.05):
-
-
-
-        self.env_name = args.env_name
-
-        self.load = args.load
-
-        self.save_network_path = args.network_path
-
-        self.num_episodes = args.num_episodes
-
-        self.num_actors = args.num_actors
-
-        self.frame_width = args.frame_width
-
-        self.frame_height = args.frame_height
-
-        self.state_length = args.state_length
-
-        self.n_step = args.n_step
-
-        self.gamma = args.gamma
-
-        self.gamma_n = self.gamma**self.n_step
-
-        self.state_size = args.state_size
-
-        self.test_epsilon = test_epsilon
-
-
-
-        self.action_interval = action_interval
-
-        self.no_op_steps = no_op_steps
-
-        self.step_limit = args.step_limit
-
-        self.num = 0
-
-        # 環境の作成
-        dummy = bias()
-        self.env = dummy.make(tData, vData, args.env_name)
-
-        self.num_actions = 5 #self.env.action_space.n
-
-        self.t = 0
-
-        self.repeated_action = 0
-
-        self.tData = tData
-        self.vData = vData
-
-        with tf.variable_scope("learner_parameters", reuse=True):
-
-            self.s, self.q_values, q_network = self.build_network()
-
-
-
-        self.q_network_weights = self.bubble_sort_parameters(q_network.trainable_weights)
-
-
-
-        self.sess = sess
-
-
-
-        self.sess.run(tf.global_variables_initializer())
-
-
-
-        with tf.device("/cpu:0"):
-
-            self.saver = tf.train.Saver(self.q_network_weights)
-
-            #load model
-            #json_string = q_network.to_json()
-            #q_network = model_from_json(json_string)
-
-            #load weights 
-            #ちゃんと読めてなかったらこっちを試す
-            #q_network.load_weights(self.save_network_path + 'learner.h5')
-
-        # Load network
-
-        if self.load:
-
-            self.load_network()
-
-
-
-    def load_network(self):
-
-        checkpoint = tf.train.get_checkpoint_state(self.save_network_path)
-
-        if checkpoint and checkpoint.model_checkpoint_path:
-
-            self.saver.restore(self.sess, checkpoint.model_checkpoint_path)
-
-            print('Successfully loaded: ' + checkpoint.model_checkpoint_path)
-
-        else:
-
-            print('Training new network...')
-
-
-
-    def bubble_sort_parameters(self, arr):
-
-        change = True
-
-        while change:
-
-            change = False
-
-            for i in range(len(arr) - 1):
-
-                if arr[i].name > arr[i + 1].name:
-
-                    arr[i], arr[i + 1] = arr[i + 1], arr[i]
-
-                    change = True
-
-        return arr
-
-
-    def build_network(self):
-        #つまり、input shapeの順番はchannel last(None, データサイズ, 変数の種類数)が正しいのではないかと思います。
-        #l_input = Input(shape=(4,84,84))
-        #l_input = Input(shape=(14,))
-
-        l_input = Input(shape=(4,12)) 
-        fltn = Dense(128, activation='relu', name="in_")(l_input)
-
-        v = Dense(128, activation='relu', name="dense_v1_")(fltn)
-
-        v = Dense(1, name="dense_v2_")(v)
-
-        adv = Dense(128, activation='relu', name="dense_adv1_")(fltn)
-
-        adv = Dense(self.num_actions, name="dense_adv2_")(adv)
-
-        #conv2d = Conv2D(32,8,strides=(4,4),activation='relu', data_format="channels_first")(l_input)
-
-        #conv2d = Conv2D(64,4,strides=(2,2),activation='relu', data_format="channels_first")(conv2d)
-
-        #conv2d = Conv2D(64,3,strides=(1,1),activation='relu', data_format="channels_first")(conv2d)
-
-        #fltn = Flatten()(conv2d)
-
-        #v = Dense(512, activation='relu', name="dense_v1_"+str(self.num))(fltn)
-
-        #v = Dense(1, name="dense_v2_"+str(self.num))(v)
-
-        #adv = Dense(512, activation='relu', name="dense_adv1_"+str(self.num))(fltn)
-
-        #adv = Dense(self.num_actions, name="dense_adv2_"+str(self.num))(adv)
-
-        y = concatenate([v,adv])
-        #this
-        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        # disable comma
-        #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions))(y)
-        model = Model(input=l_input,output=l_output)
-
-        s = tf.placeholder(tf.float32, [None, self.state_length, self.state_size])
-        #s = tf.placeholder(tf.float32, [None, self.state_length, self.frame_width, self.frame_height])
-        q_values = model(s)
-
-        return s, q_values, model
-
-
-    def preprocess(self, observation, last_observation):
-        processed_observation = np.array(observation[2:])
-
-        return np.reshape(processed_observation, (1,self.state_size))        #return np.reshape(processed_observation, (1, self.frame_width, self.frame_height))
-
-
-
-
-    def get_action_and_q(self, state):
-
-        action = self.repeated_action
-
-        q = self.q_values.eval(feed_dict={self.s: [np.float32(state)]}, session=self.sess)
-
-        if self.t % self.action_interval == 0:
-
-            if self.epsilon >= random.random():
-
-                action = random.randrange(self.num_actions)
-
-            else:
-
-                action = np.argmax(q[0])
-
-            self.repeated_action = action
-
-        return action, q[0]
-
-
-    def get_initial_state(self, observation, last_observation):
-        processed_observation = np.array(observation[2:])
-
-        #これまでの状態から最新の4状態について取得する。
-        state = [processed_observation for _ in range(self.state_length)]
-
-        return np.stack(state, axis=0)
-
-
-    def get_action_at_test(self, state):
-
-        action = self.repeated_action
-
-        if self.t % self.action_interval == 0:
-
-            if random.random() <= 0.05:
-
-                action = random.randrange(self.num_actions)
-
-            else:
-                actions = self.q_values.eval(feed_dict={self.s: [np.float32(state)]})
-
-                #ちゃんと読み込めているか確認したい
-                print('debug act worth=' + str(actions))
-                print(str(actions))
-
-
-                action = np.argmax(actions)
-
-            self.repeated_action = action
-
-        self.t += 1
-
-
-
-        return action
-
-# test_agt EOF
-
-
-----------------------------------
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-#main start
-
-import os
-
-import multiprocessing as mp
-
-import tensorflow as tf
-
-import numpy as np
-
-import argparse
-
-import time
-
-from envi import bias
-
-import random
-
-from loadData import load
-
-
-from act import Actor
-
-from learner import Learner
-
-
-
-def actor_work(args, queues, num, tData, vData):
-
-    # with tf.device('/cpu:0'):
-
-    sess = tf.InteractiveSession()
-
-    actor = Actor(args, queues, num, sess, tData, vData, param_copy_interval=2000, send_size=200)
-
-    actor.run()
-
-
-
-def leaner_work(args, queues, tData, vData):
-
-    # with tf.device('/gpu:0'):
-
-    sess = tf.InteractiveSession()
-
-    leaner = Learner(args, queues, sess, tData, vData, batch_size=126)
-
-    leaner.run()
-
-
-
-# Train Mode
-
-if __name__ == '__main__':
-
-    ld = load(5)
-    tData, vData = ld.getAllData()
-
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument('--num_actors', type=int, default=3, help='number of Actors')
-
-    parser.add_argument('--env_name', type=str, default='himawari-v0', help='_')
-
-    parser.add_argument('--train', type=int, default=1, help='train mode or test mode')
-
-    parser.add_argument('--test_gui', type=int, default=0, help='decide whether you use GUI or not in test mode')
-
-    parser.add_argument('--load', type=int, default=0, help='loading saved network')
-
-    parser.add_argument('--network_path', type=str, default=0, help='used in loading and saving (default: \'Output\saved_networks/<env_name>\')')
-
-    #parser.add_argument('--replay_memory_size', type=int, default=2000000, help='replay memory size')
-    parser.add_argument('--replay_memory_size', type=int, default=500000, help='replay memory size')
-    
-    #parser.add_argument('--initial_memory_size', type=int, default=20000, help='Learner waits until replay memory stores this number of transition')
-    parser.add_argument('--initial_memory_size', type=int, default=5000, help='Learner waits until replay memory stores this number of transition')
-    
-    #parser.add_argument('--num_episodes', type=int, default=10000, help='number of episodes each agent plays')
-    parser.add_argument('--num_episodes', type=int, default=2000, help='number of episodes each agent plays')
-
-    #parser.add_argument('--frame_width', type=int, default=84, help='width of input frames')
-    parser.add_argument('--frame_width', type=int, default=14, help='width of input frames')
-
-    #parser.add_argument('--frame_height', type=int, default=84, help='height of input frames')
-    parser.add_argument('--frame_height', type=int, default=7, help='height of input frames')
-
-    #parser.add_argument('--state_length', type=int, default=4, help='number of input frames')
-    parser.add_argument('--state_length', type=int, default=4, help='number of input frames')
-
-    #parser.add_argument('--n_step', type=int, default=3, help='n step bootstrap target')
-    parser.add_argument('--n_step', type=int, default=3, help='n step bootstrap target')
-
-    parser.add_argument('--gamma', type=float, default=0.99, help='discount factor')
-
-    parser.add_argument('--state_size', type=int, default=12, help='6 + diff(6)')
-    
-    parser.add_argument('--reward_clipping', type=int, default=1, help='1=sign(r_ori), 0=r_ori')
-
-    parser.add_argument('--step_limit', type=int, default=0, help='0:no limit, 1~:limit')
-    #引数として与えたい
-    #parser.add_argument('--data', type=float, default=allData, help='loadData')
-
-
-
-    if args.network_path == 0:
-        args.network_path = 'Output\saved_networks/' + args.env_name
-
-    if not args.load:
-        #assert not os.path.exists('saved_networks/'+args.env_name), 'Saved network already exists.'
-        tmp = 0
-        while(True):
-            if os.path.exists('Output\saved_networks' + str(tmp) + '/'+args.env_name):
-                args.network_path = 'Output\saved_networks' + str(tmp) + '/' + args.env_name
-            else:
-                args.network_path = 'Output\saved_networks' + str(tmp) + '/' + args.env_name
-                break
-            tmp = tmp + 1
-    else:
-        tmp = 0
-        while(True):
-            if os.path.exists(PATH_SAVED_NETWORK + str(tmp) + '/'+args.env_name):
-                args.network_path = PATH_SAVED_NETWORK + str(tmp) + '/' + args.env_name
-            else:
-                #最後のパスを利用するため。
-                args.network_path = PATH_SAVED_NETWORK + str(tmp-1) + '/' + args.env_name
-                break
-            tmp = tmp + 1
-
-        if not os.path.exists(args.network_path):
-            print('not found networkfolder')
-
-
-
-    if not os.path.exists(args.network_path):
-        os.makedirs(args.network_path)
-
-    
-    if args.train:
-        assert not os.path.exists(args.network_path+'_output.txt'), 'Output file already exists. Change file name.'
-
-   
-
-    args = parser.parse_args()
-
-
-    if args.train:
-
-        transition_queue = mp.Queue(100)
-
-
-
-        param_queue = mp.Queue(args.num_actors)
-
-        ps = [mp.Process(target=leaner_work, args=(args, (transition_queue, param_queue), tData, vData))]
-
-
-
-        for i in range(args.num_actors):
-
-            ps.append(mp.Process(target=actor_work, args=(args, (transition_queue, param_queue), i, tData,vData)))
-
-
-
-        for p in ps:
-            print('process start')
-            p.start()
-
-            time.sleep(0.5)
-
-
-
-        for p in ps:
-            print('process join')
-            p.join()
-
-
-    
-    # Test Mode
-        
-    else:
-
-        from test_agt import Agent
-
-        bi = bias()
-        env = bi.make(tData, vData, args.env_name)
-
-        sess = tf.InteractiveSession()
-
-        agent = Agent(args, sess, tData, vData)
-
-        t = 0
-
-        total_reward = 0
-
-        for episode in range(100):
-
-            terminal = False
- 
-            observation = env.reset(True)
-
-            for _ in range(agent.no_op_steps):
-
-                last_observation = observation
-
-                observation, _, _, _ = env.step(4)  # Do nothing
-
-            state = agent.get_initial_state(observation, last_observation)
-
-            with open(args.network_path + '\_evaluation.txt','a') as f:
-                f.write('---------start---------' + '\n')
-                f.write('episode:' + str(episode) + ',initialState:' + str(state) + '\n')
-
-            while not terminal:
-
-                last_observation = observation
-
-                action = agent.get_action_at_test(state)
-
-                observation, reward, terminal, _ = env.step(action)
-
-                with open(args.network_path + '\_evaluation.txt','a') as f:
-                    f.write('episode:' + str(episode) + ',steps:' + str(t) + ',selected_action:' + str(action) + ',reward:' + str(reward) + ',state' + str(state) + '\n')
-
-
-                env.render(episode,t,args.network_path + '\_evaluation.txt',0)
-
-                processed_observation = agent.preprocess(observation, last_observation)
-
-                state = np.append(state[1:, :], processed_observation, axis=0)
-                #state =np.append(state[1:, :, :], processed_observation, axis=0)
-
-                total_reward += reward
-
-                t += 1
-
-            with open(args.network_path + '\_evaluation.txt','a') as f:
-                f.write('episode:' + str(episode) + ',steps:' + str(t) + ',total_reward:' + str(total_reward) + '\n')
-                f.write('---------finish---------' + '\n')
-
-            with open(args.network_path + '\_evaluationSummary.txt','a') as f:
-                f.write('episode:' + str(episode) + ',steps:' + str(t) + ',total_reward:' + str(total_reward) + '\n')
-            
-            text = 'EPISODE: {0:6d} / STEPS: {1:5d} / EPSILON: {2:.5f} / TOTAL_REWARD: {3:3.0f}'.format(
-
-                episode + 1, t, agent.test_epsilon, total_reward)
-
-            print(text)
-
-            total_reward = 0
-
-            t = 0
-
-# main EOF
+---------start---------
+episode:0,initialState:[[0.61094819 0.5884653  0.47018573 0.54643206 0.55400782 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61094819 0.5884653  0.47018573 0.54643206 0.55400782 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61094819 0.5884653  0.47018573 0.54643206 0.55400782 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61094819 0.5884653  0.47018573 0.54643206 0.55400782 0.60801564
+  0.         0.         0.         0.         0.         0.        ]]
+episode:0,steps:0,selected_action:3,reward:0,state[[0.61094819 0.5884653  0.47018573 0.54643206 0.55400782 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61094819 0.5884653  0.47018573 0.54643206 0.55400782 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61094819 0.5884653  0.47018573 0.54643206 0.55400782 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61094819 0.5884653  0.47018573 0.54643206 0.55400782 0.60801564
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:0,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:0,steps:1,selected_action:3,reward:0,state[[ 0.61094819  0.5884653   0.47018573  0.54643206  0.55400782  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61094819  0.5884653   0.47018573  0.54643206  0.55400782  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61094819  0.5884653   0.47018573  0.54643206  0.55400782  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60508309  0.58553275  0.46041056  0.51515152  0.54154448  0.60117302
+  -0.0058651  -0.00293255 -0.00977517 -0.03128055 -0.01246334 -0.00684262]]
+actNumber:0,episode:0,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:0,steps:2,selected_action:3,reward:-1,state[[ 0.61094819  0.5884653   0.47018573  0.54643206  0.55400782  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61094819  0.5884653   0.47018573  0.54643206  0.55400782  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60508309  0.58553275  0.46041056  0.51515152  0.54154448  0.60117302
+  -0.0058651  -0.00293255 -0.00977517 -0.03128055 -0.01246334 -0.00684262]
+ [ 0.60606061  0.58357771  0.45454545  0.48778104  0.5329912   0.58553275
+   0.00097752 -0.00195503 -0.0058651  -0.02737048 -0.00855327 -0.01564027]]
+actNumber:0,episode:0,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:0,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:1,initialState:[[0.5542522  0.51026393 0.46138807 0.59921799 0.53128055 0.53274682
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.51026393 0.46138807 0.59921799 0.53128055 0.53274682
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.51026393 0.46138807 0.59921799 0.53128055 0.53274682
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.51026393 0.46138807 0.59921799 0.53128055 0.53274682
+  0.         0.         0.         0.         0.         0.        ]]
+episode:1,steps:0,selected_action:3,reward:0,state[[0.5542522  0.51026393 0.46138807 0.59921799 0.53128055 0.53274682
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.51026393 0.46138807 0.59921799 0.53128055 0.53274682
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.51026393 0.46138807 0.59921799 0.53128055 0.53274682
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.51026393 0.46138807 0.59921799 0.53128055 0.53274682
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:1,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:1,steps:1,selected_action:3,reward:0,state[[ 0.5542522   0.51026393  0.46138807  0.59921799  0.53128055  0.53274682
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5542522   0.51026393  0.46138807  0.59921799  0.53128055  0.53274682
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5542522   0.51026393  0.46138807  0.59921799  0.53128055  0.53274682
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55913978  0.50048876  0.44965787  0.57771261  0.52174976  0.53079179
+   0.00488759 -0.00977517 -0.0117302  -0.02150538 -0.00953079 -0.00195503]]
+actNumber:0,episode:1,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:1,steps:2,selected_action:3,reward:0,state[[ 0.5542522   0.51026393  0.46138807  0.59921799  0.53128055  0.53274682
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5542522   0.51026393  0.46138807  0.59921799  0.53128055  0.53274682
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55913978  0.50048876  0.44965787  0.57771261  0.52174976  0.53079179
+   0.00488759 -0.00977517 -0.0117302  -0.02150538 -0.00953079 -0.00195503]
+ [ 0.5826002   0.51026393  0.47018573  0.58944281  0.53812317  0.54447703
+   0.02346041  0.00977517  0.02052786  0.0117302   0.01637341  0.01368524]]
+actNumber:0,episode:1,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:1,steps:3,selected_action:3,reward:0,state[[ 0.5542522   0.51026393  0.46138807  0.59921799  0.53128055  0.53274682
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55913978  0.50048876  0.44965787  0.57771261  0.52174976  0.53079179
+   0.00488759 -0.00977517 -0.0117302  -0.02150538 -0.00953079 -0.00195503]
+ [ 0.5826002   0.51026393  0.47018573  0.58944281  0.53812317  0.54447703
+   0.02346041  0.00977517  0.02052786  0.0117302   0.01637341  0.01368524]
+ [ 0.57771261  0.49853372  0.46823069  0.58748778  0.5329912   0.56109482
+  -0.00488759 -0.01173021 -0.00195503 -0.00195503 -0.00513196  0.01661779]]
+actNumber:0,episode:1,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:1,steps:4,selected_action:3,reward:0,state[[ 0.55913978  0.50048876  0.44965787  0.57771261  0.52174976  0.53079179
+   0.00488759 -0.00977517 -0.0117302  -0.02150538 -0.00953079 -0.00195503]
+ [ 0.5826002   0.51026393  0.47018573  0.58944281  0.53812317  0.54447703
+   0.02346041  0.00977517  0.02052786  0.0117302   0.01637341  0.01368524]
+ [ 0.57771261  0.49853372  0.46823069  0.58748778  0.5329912   0.56109482
+  -0.00488759 -0.01173021 -0.00195503 -0.00195503 -0.00513196  0.01661779]
+ [ 0.5884653   0.49462366  0.46236559  0.56500489  0.52761486  0.55131965
+   0.01075269 -0.00391007 -0.0058651  -0.02248289 -0.00537634 -0.00977517]]
+actNumber:0,episode:1,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:1,steps:5,selected_action:3,reward:0,state[[ 0.5826002   0.51026393  0.47018573  0.58944281  0.53812317  0.54447703
+   0.02346041  0.00977517  0.02052786  0.0117302   0.01637341  0.01368524]
+ [ 0.57771261  0.49853372  0.46823069  0.58748778  0.5329912   0.56109482
+  -0.00488759 -0.01173021 -0.00195503 -0.00195503 -0.00513196  0.01661779]
+ [ 0.5884653   0.49462366  0.46236559  0.56500489  0.52761486  0.55131965
+   0.01075269 -0.00391007 -0.0058651  -0.02248289 -0.00537634 -0.00977517]
+ [ 0.60312805  0.50635386  0.48680352  0.57869013  0.54374389  0.56891496
+   0.01466276  0.0117302   0.02443793  0.01368524  0.01612903  0.01759531]]
+actNumber:0,episode:1,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:1,steps:6,selected_action:3,reward:-1,state[[ 0.57771261  0.49853372  0.46823069  0.58748778  0.5329912   0.56109482
+  -0.00488759 -0.01173021 -0.00195503 -0.00195503 -0.00513196  0.01661779]
+ [ 0.5884653   0.49462366  0.46236559  0.56500489  0.52761486  0.55131965
+   0.01075269 -0.00391007 -0.0058651  -0.02248289 -0.00537634 -0.00977517]
+ [ 0.60312805  0.50635386  0.48680352  0.57869013  0.54374389  0.56891496
+   0.01466276  0.0117302   0.02443793  0.01368524  0.01612903  0.01759531]
+ [ 0.59042033  0.49657869  0.4740958   0.56109482  0.53054741  0.56500489
+  -0.01270772 -0.00977517 -0.01270772 -0.01759531 -0.01319648 -0.00391007]]
+actNumber:0,episode:1,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:1,steps:7,total_reward:-1
+---------finish---------
+---------start---------
+episode:2,initialState:[[0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]]
+episode:2,steps:0,selected_action:3,reward:0,state[[0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:2,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'x' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:2,steps:1,selected_action:3,reward:0,state[[0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.50635386 0.44672532 0.58651026 0.51955034 0.54154448
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56891496 0.51906158 0.46529814 0.59726295 0.53763441 0.55620723
+  0.03030303 0.01270772 0.01857283 0.01075269 0.01808407 0.01466276]]
+actNumber:0,episode:2,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:2,steps:2,selected_action:3,reward:0,state[[ 0.53861193  0.50635386  0.44672532  0.58651026  0.51955034  0.54154448
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53861193  0.50635386  0.44672532  0.58651026  0.51955034  0.54154448
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56891496  0.51906158  0.46529814  0.59726295  0.53763441  0.55620723
+   0.03030303  0.01270772  0.01857283  0.01075269  0.01808407  0.01466276]
+ [ 0.56500489  0.50733138  0.46041056  0.5943304   0.53176931  0.57282502
+  -0.00391007 -0.01173021 -0.00488759 -0.00293255 -0.0058651   0.01661779]]
+actNumber:0,episode:2,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:2,steps:3,selected_action:3,reward:0,state[[ 0.53861193  0.50635386  0.44672532  0.58651026  0.51955034  0.54154448
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56891496  0.51906158  0.46529814  0.59726295  0.53763441  0.55620723
+   0.03030303  0.01270772  0.01857283  0.01075269  0.01808407  0.01466276]
+ [ 0.56500489  0.50733138  0.46041056  0.5943304   0.53176931  0.57282502
+  -0.00391007 -0.01173021 -0.00488759 -0.00293255 -0.0058651   0.01661779]
+ [ 0.58064516  0.50537634  0.45356794  0.57282502  0.52810362  0.5659824
+   0.01564027 -0.00195503 -0.00684262 -0.02150538 -0.00366569 -0.00684262]]
+actNumber:0,episode:2,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:2,steps:4,selected_action:3,reward:0,state[[ 0.56891496  0.51906158  0.46529814  0.59726295  0.53763441  0.55620723
+   0.03030303  0.01270772  0.01857283  0.01075269  0.01808407  0.01466276]
+ [ 0.56500489  0.50733138  0.46041056  0.5943304   0.53176931  0.57282502
+  -0.00391007 -0.01173021 -0.00488759 -0.00293255 -0.0058651   0.01661779]
+ [ 0.58064516  0.50537634  0.45356794  0.57282502  0.52810362  0.5659824
+   0.01564027 -0.00195503 -0.00684262 -0.02150538 -0.00366569 -0.00684262]
+ [ 0.59824047  0.514174    0.47311828  0.58651026  0.54301075  0.58162268
+   0.01759531  0.00879765  0.01955034  0.01368524  0.01490714  0.01564027]]
+actNumber:0,episode:2,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:2,steps:5,selected_action:3,reward:0,state[[ 0.56500489  0.50733138  0.46041056  0.5943304   0.53176931  0.57282502
+  -0.00391007 -0.01173021 -0.00488759 -0.00293255 -0.0058651   0.01661779]
+ [ 0.58064516  0.50537634  0.45356794  0.57282502  0.52810362  0.5659824
+   0.01564027 -0.00195503 -0.00684262 -0.02150538 -0.00366569 -0.00684262]
+ [ 0.59824047  0.514174    0.47311828  0.58651026  0.54301075  0.58162268
+   0.01759531  0.00879765  0.01955034  0.01368524  0.01490714  0.01564027]
+ [ 0.59042033  0.50830889  0.46627566  0.56989247  0.53372434  0.58553275
+  -0.00782014 -0.0058651  -0.00684262 -0.01661779 -0.00928641  0.00391007]]
+actNumber:0,episode:2,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:2,steps:6,selected_action:3,reward:0,state[[ 0.58064516  0.50537634  0.45356794  0.57282502  0.52810362  0.5659824
+   0.01564027 -0.00195503 -0.00684262 -0.02150538 -0.00366569 -0.00684262]
+ [ 0.59824047  0.514174    0.47311828  0.58651026  0.54301075  0.58162268
+   0.01759531  0.00879765  0.01955034  0.01368524  0.01490714  0.01564027]
+ [ 0.59042033  0.50830889  0.46627566  0.56989247  0.53372434  0.58553275
+  -0.00782014 -0.0058651  -0.00684262 -0.01661779 -0.00928641  0.00391007]
+ [ 0.60312805  0.51906158  0.46725318  0.5483871   0.53445748  0.57086999
+   0.01270772  0.01075269  0.00097752 -0.02150538  0.00073314 -0.01466276]]
+actNumber:0,episode:2,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:2,steps:7,selected_action:3,reward:-1,state[[ 0.59824047  0.514174    0.47311828  0.58651026  0.54301075  0.58162268
+   0.01759531  0.00879765  0.01955034  0.01368524  0.01490714  0.01564027]
+ [ 0.59042033  0.50830889  0.46627566  0.56989247  0.53372434  0.58553275
+  -0.00782014 -0.0058651  -0.00684262 -0.01661779 -0.00928641  0.00391007]
+ [ 0.60312805  0.51906158  0.46725318  0.5483871   0.53445748  0.57086999
+   0.01270772  0.01075269  0.00097752 -0.02150538  0.00073314 -0.01466276]
+ [ 0.61192571  0.53176931  0.48680352  0.5601173   0.54765396  0.58162268
+   0.00879765  0.01270772  0.01955034  0.0117302   0.01319648  0.01075269]]
+actNumber:0,episode:2,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:2,steps:8,total_reward:-1
+---------finish---------
+---------start---------
+episode:3,initialState:[[0.57869013 0.54545455 0.47605083 0.5601173  0.5400782  0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57869013 0.54545455 0.47605083 0.5601173  0.5400782  0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57869013 0.54545455 0.47605083 0.5601173  0.5400782  0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57869013 0.54545455 0.47605083 0.5601173  0.5400782  0.60508309
+  0.         0.         0.         0.         0.         0.        ]]
+episode:3,steps:0,selected_action:3,reward:0,state[[0.57869013 0.54545455 0.47605083 0.5601173  0.5400782  0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57869013 0.54545455 0.47605083 0.5601173  0.5400782  0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57869013 0.54545455 0.47605083 0.5601173  0.5400782  0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57869013 0.54545455 0.47605083 0.5601173  0.5400782  0.60508309
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:3,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:3,steps:1,selected_action:3,reward:0,state[[ 0.57869013  0.54545455  0.47605083  0.5601173   0.5400782   0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57869013  0.54545455  0.47605083  0.5601173   0.5400782   0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57869013  0.54545455  0.47605083  0.5601173   0.5400782   0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59237537  0.56207234  0.45747801  0.54056696  0.53812317  0.60215054
+   0.01368524  0.01661779 -0.01857283 -0.01955034 -0.00195503 -0.00293255]]
+actNumber:0,episode:3,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:3,steps:2,selected_action:3,reward:0,state[[ 0.57869013  0.54545455  0.47605083  0.5601173   0.5400782   0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57869013  0.54545455  0.47605083  0.5601173   0.5400782   0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59237537  0.56207234  0.45747801  0.54056696  0.53812317  0.60215054
+   0.01368524  0.01661779 -0.01857283 -0.01955034 -0.00195503 -0.00293255]
+ [ 0.60508309  0.57575758  0.44868035  0.52101662  0.53763441  0.59530792
+   0.01270772  0.01368524 -0.00879765 -0.01955034 -0.00048876 -0.00684262]]
+actNumber:0,episode:3,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:3,steps:3,selected_action:3,reward:0,state[[ 0.57869013  0.54545455  0.47605083  0.5601173   0.5400782   0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59237537  0.56207234  0.45747801  0.54056696  0.53812317  0.60215054
+   0.01368524  0.01661779 -0.01857283 -0.01955034 -0.00195503 -0.00293255]
+ [ 0.60508309  0.57575758  0.44868035  0.52101662  0.53763441  0.59530792
+   0.01270772  0.01368524 -0.00879765 -0.01955034 -0.00048876 -0.00684262]
+ [ 0.61485826  0.58748778  0.45552297  0.50146628  0.53983382  0.58944281
+   0.00977517  0.0117302   0.00684262 -0.01955034  0.00219941 -0.0058651 ]]
+actNumber:0,episode:3,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:3,steps:4,selected_action:3,reward:-1,state[[ 0.59237537  0.56207234  0.45747801  0.54056696  0.53812317  0.60215054
+   0.01368524  0.01661779 -0.01857283 -0.01955034 -0.00195503 -0.00293255]
+ [ 0.60508309  0.57575758  0.44868035  0.52101662  0.53763441  0.59530792
+   0.01270772  0.01368524 -0.00879765 -0.01955034 -0.00048876 -0.00684262]
+ [ 0.61485826  0.58748778  0.45552297  0.50146628  0.53983382  0.58944281
+   0.00977517  0.0117302   0.00684262 -0.01955034  0.00219941 -0.0058651 ]
+ [ 0.62170088  0.5943304   0.46529814  0.49169111  0.54325513  0.58944281
+   0.00684262  0.00684262  0.00977517 -0.00977517  0.00342131  0.        ]]
+actNumber:0,episode:3,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:3,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:4,initialState:[[0.52394917 0.60312805 0.53274682 0.47018573 0.53250244 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60312805 0.53274682 0.47018573 0.53250244 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60312805 0.53274682 0.47018573 0.53250244 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60312805 0.53274682 0.47018573 0.53250244 0.59042033
+  0.         0.         0.         0.         0.         0.        ]]
+episode:4,steps:0,selected_action:3,reward:-1,state[[0.52394917 0.60312805 0.53274682 0.47018573 0.53250244 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60312805 0.53274682 0.47018573 0.53250244 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60312805 0.53274682 0.47018573 0.53250244 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60312805 0.53274682 0.47018573 0.53250244 0.59042033
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:4,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:4,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:5,initialState:[[0.5659824  0.49560117 0.46529814 0.59824047 0.53128055 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5659824  0.49560117 0.46529814 0.59824047 0.53128055 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5659824  0.49560117 0.46529814 0.59824047 0.53128055 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5659824  0.49560117 0.46529814 0.59824047 0.53128055 0.5826002
+  0.         0.         0.         0.         0.         0.        ]]
+episode:5,steps:0,selected_action:3,reward:0,state[[0.5659824  0.49560117 0.46529814 0.59824047 0.53128055 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5659824  0.49560117 0.46529814 0.59824047 0.53128055 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5659824  0.49560117 0.46529814 0.59824047 0.53128055 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5659824  0.49560117 0.46529814 0.59824047 0.53128055 0.5826002
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:5,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:5,steps:1,selected_action:3,reward:0,state[[ 0.5659824   0.49560117  0.46529814  0.59824047  0.53128055  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5659824   0.49560117  0.46529814  0.59824047  0.53128055  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5659824   0.49560117  0.46529814  0.59824047  0.53128055  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.49853372  0.46529814  0.59139785  0.53372434  0.59237537
+   0.01368524  0.00293255  0.         -0.00684262  0.00244379  0.00977517]]
+actNumber:0,episode:5,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:5,steps:2,selected_action:3,reward:0,state[[ 0.5659824   0.49560117  0.46529814  0.59824047  0.53128055  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5659824   0.49560117  0.46529814  0.59824047  0.53128055  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.49853372  0.46529814  0.59139785  0.53372434  0.59237537
+   0.01368524  0.00293255  0.         -0.00684262  0.00244379  0.00977517]
+ [ 0.60117302  0.5200391   0.48484848  0.60410557  0.55254154  0.60899316
+   0.02150538  0.02150538  0.01955034  0.01270772  0.0188172   0.01661779]]
+actNumber:0,episode:5,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:5,steps:3,selected_action:3,reward:0,state[[ 0.5659824   0.49560117  0.46529814  0.59824047  0.53128055  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.49853372  0.46529814  0.59139785  0.53372434  0.59237537
+   0.01368524  0.00293255  0.         -0.00684262  0.00244379  0.00977517]
+ [ 0.60117302  0.5200391   0.48484848  0.60410557  0.55254154  0.60899316
+   0.02150538  0.02150538  0.01955034  0.01270772  0.0188172   0.01661779]
+ [ 0.59824047  0.52101662  0.46823069  0.57478006  0.54056696  0.59824047
+  -0.00293255  0.00097752 -0.01661779 -0.02932551 -0.01197458 -0.01075269]]
+actNumber:0,episode:5,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:5,steps:4,selected_action:3,reward:0,state[[ 0.57966764  0.49853372  0.46529814  0.59139785  0.53372434  0.59237537
+   0.01368524  0.00293255  0.         -0.00684262  0.00244379  0.00977517]
+ [ 0.60117302  0.5200391   0.48484848  0.60410557  0.55254154  0.60899316
+   0.02150538  0.02150538  0.01955034  0.01270772  0.0188172   0.01661779]
+ [ 0.59824047  0.52101662  0.46823069  0.57478006  0.54056696  0.59824047
+  -0.00293255  0.00097752 -0.01661779 -0.02932551 -0.01197458 -0.01075269]
+ [ 0.60410557  0.53079179  0.47214076  0.56402737  0.54276637  0.59824047
+   0.0058651   0.00977517  0.00391007 -0.01075269  0.00219941  0.        ]]
+actNumber:0,episode:5,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:5,steps:5,selected_action:3,reward:0,state[[ 0.60117302  0.5200391   0.48484848  0.60410557  0.55254154  0.60899316
+   0.02150538  0.02150538  0.01955034  0.01270772  0.0188172   0.01661779]
+ [ 0.59824047  0.52101662  0.46823069  0.57478006  0.54056696  0.59824047
+  -0.00293255  0.00097752 -0.01661779 -0.02932551 -0.01197458 -0.01075269]
+ [ 0.60410557  0.53079179  0.47214076  0.56402737  0.54276637  0.59824047
+   0.0058651   0.00977517  0.00391007 -0.01075269  0.00219941  0.        ]
+ [ 0.62170088  0.55327468  0.49657869  0.57184751  0.56085044  0.60606061
+   0.01759531  0.02248289  0.02443793  0.00782014  0.01808407  0.00782014]]
+actNumber:0,episode:5,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:5,steps:6,selected_action:3,reward:-1,state[[ 0.59824047  0.52101662  0.46823069  0.57478006  0.54056696  0.59824047
+  -0.00293255  0.00097752 -0.01661779 -0.02932551 -0.01197458 -0.01075269]
+ [ 0.60410557  0.53079179  0.47214076  0.56402737  0.54276637  0.59824047
+   0.0058651   0.00977517  0.00391007 -0.01075269  0.00219941  0.        ]
+ [ 0.62170088  0.55327468  0.49657869  0.57184751  0.56085044  0.60606061
+   0.01759531  0.02248289  0.02443793  0.00782014  0.01808407  0.00782014]
+ [ 0.61583578  0.54545455  0.4799609   0.53958944  0.54521017  0.58455523
+  -0.0058651  -0.00782014 -0.01661779 -0.03225806 -0.01564027 -0.02150538]]
+actNumber:0,episode:5,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:5,steps:7,total_reward:-1
+---------finish---------
+---------start---------
+episode:6,initialState:[[0.54936461 0.50048876 0.4457478  0.59237537 0.52199414 0.49657869
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54936461 0.50048876 0.4457478  0.59237537 0.52199414 0.49657869
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54936461 0.50048876 0.4457478  0.59237537 0.52199414 0.49657869
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54936461 0.50048876 0.4457478  0.59237537 0.52199414 0.49657869
+  0.         0.         0.         0.         0.         0.        ]]
+episode:6,steps:0,selected_action:3,reward:0,state[[0.54936461 0.50048876 0.4457478  0.59237537 0.52199414 0.49657869
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54936461 0.50048876 0.4457478  0.59237537 0.52199414 0.49657869
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54936461 0.50048876 0.4457478  0.59237537 0.52199414 0.49657869
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54936461 0.50048876 0.4457478  0.59237537 0.52199414 0.49657869
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:6,step:0
+[['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:6,steps:1,selected_action:3,reward:0,state[[ 0.54936461  0.50048876  0.4457478   0.59237537  0.52199414  0.49657869
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54936461  0.50048876  0.4457478   0.59237537  0.52199414  0.49657869
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54936461  0.50048876  0.4457478   0.59237537  0.52199414  0.49657869
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54447703  0.49169111  0.43206256  0.57575758  0.51099707  0.49755621
+  -0.00488759 -0.00879765 -0.01368524 -0.01661779 -0.01099707  0.00097752]]
+actNumber:0,episode:6,step:1
+[['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:6,steps:2,selected_action:3,reward:0,state[[ 0.54936461  0.50048876  0.4457478   0.59237537  0.52199414  0.49657869
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54936461  0.50048876  0.4457478   0.59237537  0.52199414  0.49657869
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54447703  0.49169111  0.43206256  0.57575758  0.51099707  0.49755621
+  -0.00488759 -0.00879765 -0.01368524 -0.01661779 -0.01099707  0.00097752]
+ [ 0.56695992  0.50439883  0.45259042  0.58944281  0.528348    0.51319648
+   0.02248289  0.01270772  0.02052786  0.01368524  0.01735093  0.01564027]]
+actNumber:0,episode:6,step:2
+[['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:6,steps:3,selected_action:3,reward:0,state[[ 0.54936461  0.50048876  0.4457478   0.59237537  0.52199414  0.49657869
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54447703  0.49169111  0.43206256  0.57575758  0.51099707  0.49755621
+  -0.00488759 -0.00879765 -0.01368524 -0.01661779 -0.01099707  0.00097752]
+ [ 0.56695992  0.50439883  0.45259042  0.58944281  0.528348    0.51319648
+   0.02248289  0.01270772  0.02052786  0.01368524  0.01735093  0.01564027]
+ [ 0.55718475  0.48875855  0.44183773  0.57771261  0.51637341  0.52394917
+  -0.00977517 -0.01564027 -0.01075269 -0.0117302  -0.01197458  0.01075269]]
+actNumber:0,episode:6,step:3
+[['#' '#' 'x' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:6,steps:4,selected_action:3,reward:0,state[[ 0.54447703  0.49169111  0.43206256  0.57575758  0.51099707  0.49755621
+  -0.00488759 -0.00879765 -0.01368524 -0.01661779 -0.01099707  0.00097752]
+ [ 0.56695992  0.50439883  0.45259042  0.58944281  0.528348    0.51319648
+   0.02248289  0.01270772  0.02052786  0.01368524  0.01735093  0.01564027]
+ [ 0.55718475  0.48875855  0.44183773  0.57771261  0.51637341  0.52394917
+  -0.00977517 -0.01564027 -0.01075269 -0.0117302  -0.01197458  0.01075269]
+ [ 0.5826002   0.49853372  0.45552297  0.57869013  0.52883676  0.53079179
+   0.02541545  0.00977517  0.01368524  0.00097752  0.01246334  0.00684262]]
+actNumber:0,episode:6,step:4
+[['#' 'x' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:6,steps:5,selected_action:3,reward:0,state[[ 0.56695992  0.50439883  0.45259042  0.58944281  0.528348    0.51319648
+   0.02248289  0.01270772  0.02052786  0.01368524  0.01735093  0.01564027]
+ [ 0.55718475  0.48875855  0.44183773  0.57771261  0.51637341  0.52394917
+  -0.00977517 -0.01564027 -0.01075269 -0.0117302  -0.01197458  0.01075269]
+ [ 0.5826002   0.49853372  0.45552297  0.57869013  0.52883676  0.53079179
+   0.02541545  0.00977517  0.01368524  0.00097752  0.01246334  0.00684262]
+ [ 0.57575758  0.48778104  0.45650049  0.57771261  0.52443793  0.5483871
+  -0.00684262 -0.01075269  0.00097752 -0.00097752 -0.00439883  0.01759531]]
+actNumber:0,episode:6,step:5
+[['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:6,steps:6,selected_action:3,reward:-1,state[[ 0.55718475  0.48875855  0.44183773  0.57771261  0.51637341  0.52394917
+  -0.00977517 -0.01564027 -0.01075269 -0.0117302  -0.01197458  0.01075269]
+ [ 0.5826002   0.49853372  0.45552297  0.57869013  0.52883676  0.53079179
+   0.02541545  0.00977517  0.01368524  0.00097752  0.01246334  0.00684262]
+ [ 0.57575758  0.48778104  0.45650049  0.57771261  0.52443793  0.5483871
+  -0.00684262 -0.01075269  0.00097752 -0.00097752 -0.00439883  0.01759531]
+ [ 0.5943304   0.49657869  0.46041056  0.56891496  0.53005865  0.54056696
+   0.01857283  0.00879765  0.00391007 -0.00879765  0.00562072 -0.00782014]]
+actNumber:0,episode:6,step:6
+[['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:6,steps:7,total_reward:-1
+---------finish---------
+---------start---------
+episode:7,initialState:[[0.51710655 0.59139785 0.5542522  0.46334311 0.53152493 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51710655 0.59139785 0.5542522  0.46334311 0.53152493 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51710655 0.59139785 0.5542522  0.46334311 0.53152493 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51710655 0.59139785 0.5542522  0.46334311 0.53152493 0.58162268
+  0.         0.         0.         0.         0.         0.        ]]
+episode:7,steps:0,selected_action:3,reward:-1,state[[0.51710655 0.59139785 0.5542522  0.46334311 0.53152493 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51710655 0.59139785 0.5542522  0.46334311 0.53152493 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51710655 0.59139785 0.5542522  0.46334311 0.53152493 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51710655 0.59139785 0.5542522  0.46334311 0.53152493 0.58162268
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:7,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:7,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:8,initialState:[[0.60801564 0.514174   0.47507331 0.57575758 0.54325513 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.514174   0.47507331 0.57575758 0.54325513 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.514174   0.47507331 0.57575758 0.54325513 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.514174   0.47507331 0.57575758 0.54325513 0.57478006
+  0.         0.         0.         0.         0.         0.        ]]
+episode:8,steps:0,selected_action:3,reward:0,state[[0.60801564 0.514174   0.47507331 0.57575758 0.54325513 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.514174   0.47507331 0.57575758 0.54325513 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.514174   0.47507331 0.57575758 0.54325513 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.514174   0.47507331 0.57575758 0.54325513 0.57478006
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:8,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:8,steps:1,selected_action:3,reward:0,state[[ 0.60801564  0.514174    0.47507331  0.57575758  0.54325513  0.57478006
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60801564  0.514174    0.47507331  0.57575758  0.54325513  0.57478006
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60801564  0.514174    0.47507331  0.57575758  0.54325513  0.57478006
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60508309  0.51319648  0.46432063  0.5483871   0.53274682  0.5659824
+  -0.00293255 -0.00097752 -0.01075269 -0.02737048 -0.01050831 -0.00879765]]
+actNumber:0,episode:8,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:8,steps:2,selected_action:3,reward:-1,state[[ 0.60801564  0.514174    0.47507331  0.57575758  0.54325513  0.57478006
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60801564  0.514174    0.47507331  0.57575758  0.54325513  0.57478006
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60508309  0.51319648  0.46432063  0.5483871   0.53274682  0.5659824
+  -0.00293255 -0.00097752 -0.01075269 -0.02737048 -0.01050831 -0.00879765]
+ [ 0.59726295  0.514174    0.47116325  0.5483871   0.53274682  0.57478006
+  -0.00782014  0.00097752  0.00684262  0.          0.          0.00879765]]
+actNumber:0,episode:8,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:8,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:9,initialState:[[0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]]
+episode:9,steps:0,selected_action:3,reward:0,state[[0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:9,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:9,steps:1,selected_action:3,reward:0,state[[0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61192571 0.51710655 0.48093842 0.57282502 0.54569892 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61974585 0.53079179 0.49364614 0.57380254 0.55449658 0.5884653
+  0.00782014 0.01368524 0.01270772 0.00097752 0.00879765 0.00684262]]
+actNumber:0,episode:9,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:9,steps:2,selected_action:3,reward:-1,state[[ 0.61192571  0.51710655  0.48093842  0.57282502  0.54569892  0.58162268
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61192571  0.51710655  0.48093842  0.57282502  0.54569892  0.58162268
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61974585  0.53079179  0.49364614  0.57380254  0.55449658  0.5884653
+   0.00782014  0.01368524  0.01270772  0.00097752  0.00879765  0.00684262]
+ [ 0.60997067  0.52492669  0.47898338  0.54740958  0.54032258  0.57575758
+  -0.00977517 -0.0058651  -0.01466276 -0.02639296 -0.014174   -0.01270772]]
+actNumber:0,episode:9,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:9,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:10,initialState:[[0.61388074 0.62658846 0.46334311 0.485826   0.54740958 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.62658846 0.46334311 0.485826   0.54740958 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.62658846 0.46334311 0.485826   0.54740958 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.62658846 0.46334311 0.485826   0.54740958 0.60508309
+  0.         0.         0.         0.         0.         0.        ]]
+episode:10,steps:0,selected_action:3,reward:-1,state[[0.61388074 0.62658846 0.46334311 0.485826   0.54740958 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.62658846 0.46334311 0.485826   0.54740958 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.62658846 0.46334311 0.485826   0.54740958 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.62658846 0.46334311 0.485826   0.54740958 0.60508309
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:10,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:10,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:11,initialState:[[0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]]
+episode:11,steps:0,selected_action:3,reward:0,state[[0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:11,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:11,steps:1,selected_action:3,reward:0,state[[0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5200391  0.60410557 0.55131965 0.4799609  0.53885631 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53763441 0.62170088 0.5601173  0.49560117 0.55376344 0.61192571
+  0.01759531 0.01759531 0.00879765 0.01564027 0.01490714 0.00391007]]
+actNumber:0,episode:11,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:11,steps:2,selected_action:3,reward:-1,state[[ 0.5200391   0.60410557  0.55131965  0.4799609   0.53885631  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5200391   0.60410557  0.55131965  0.4799609   0.53885631  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53763441  0.62170088  0.5601173   0.49560117  0.55376344  0.61192571
+   0.01759531  0.01759531  0.00879765  0.01564027  0.01490714  0.00391007]
+ [ 0.54740958  0.61681329  0.51808407  0.47800586  0.5400782   0.5943304
+   0.00977517 -0.00488759 -0.04203324 -0.01759531 -0.01368524 -0.01759531]]
+actNumber:0,episode:11,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:11,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:12,initialState:[[0.63929619 0.60117302 0.50830889 0.56109482 0.57746823 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63929619 0.60117302 0.50830889 0.56109482 0.57746823 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63929619 0.60117302 0.50830889 0.56109482 0.57746823 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63929619 0.60117302 0.50830889 0.56109482 0.57746823 0.62561095
+  0.         0.         0.         0.         0.         0.        ]]
+episode:12,steps:0,selected_action:3,reward:0,state[[0.63929619 0.60117302 0.50830889 0.56109482 0.57746823 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63929619 0.60117302 0.50830889 0.56109482 0.57746823 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63929619 0.60117302 0.50830889 0.56109482 0.57746823 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63929619 0.60117302 0.50830889 0.56109482 0.57746823 0.62561095
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:12,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:12,steps:1,selected_action:3,reward:-1,state[[ 0.63929619  0.60117302  0.50830889  0.56109482  0.57746823  0.62561095
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.63929619  0.60117302  0.50830889  0.56109482  0.57746823  0.62561095
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.63929619  0.60117302  0.50830889  0.56109482  0.57746823  0.62561095
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.62561095  0.5884653   0.49560117  0.53274682  0.56060606  0.61192571
+  -0.01368524 -0.01270772 -0.01270772 -0.028348   -0.01686217 -0.01368524]]
+actNumber:0,episode:12,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:12,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:13,initialState:[[0.58162268 0.63538612 0.54936461 0.51808407 0.57111437 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.63538612 0.54936461 0.51808407 0.57111437 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.63538612 0.54936461 0.51808407 0.57111437 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.63538612 0.54936461 0.51808407 0.57111437 0.62658846
+  0.         0.         0.         0.         0.         0.        ]]
+episode:13,steps:0,selected_action:3,reward:-1,state[[0.58162268 0.63538612 0.54936461 0.51808407 0.57111437 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.63538612 0.54936461 0.51808407 0.57111437 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.63538612 0.54936461 0.51808407 0.57111437 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.63538612 0.54936461 0.51808407 0.57111437 0.62658846
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:13,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:13,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:14,initialState:[[0.58357771 0.56304985 0.56500489 0.63636364 0.58699902 0.64418377
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.56304985 0.56500489 0.63636364 0.58699902 0.64418377
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.56304985 0.56500489 0.63636364 0.58699902 0.64418377
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.56304985 0.56500489 0.63636364 0.58699902 0.64418377
+  0.         0.         0.         0.         0.         0.        ]]
+episode:14,steps:0,selected_action:3,reward:0,state[[0.58357771 0.56304985 0.56500489 0.63636364 0.58699902 0.64418377
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.56304985 0.56500489 0.63636364 0.58699902 0.64418377
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.56304985 0.56500489 0.63636364 0.58699902 0.64418377
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.56304985 0.56500489 0.63636364 0.58699902 0.64418377
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:14,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'x' '←']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:14,steps:1,selected_action:4,reward:0,state[[ 0.58357771  0.56304985  0.56500489  0.63636364  0.58699902  0.64418377
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.56304985  0.56500489  0.63636364  0.58699902  0.64418377
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.56304985  0.56500489  0.63636364  0.58699902  0.64418377
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5943304   0.56989247  0.55620723  0.63343109  0.5884653   0.65786901
+   0.01075269  0.00684262 -0.00879765 -0.00293255  0.00146628  0.01368524]]
+actNumber:0,episode:14,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'x' '←']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:14,steps:2,selected_action:3,reward:0,state[[ 0.58357771  0.56304985  0.56500489  0.63636364  0.58699902  0.64418377
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.56304985  0.56500489  0.63636364  0.58699902  0.64418377
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5943304   0.56989247  0.55620723  0.63343109  0.5884653   0.65786901
+   0.01075269  0.00684262 -0.00879765 -0.00293255  0.00146628  0.01368524]
+ [ 0.5943304   0.56989247  0.55620723  0.63343109  0.5884653   0.65786901
+   0.          0.          0.          0.          0.          0.        ]]
+actNumber:0,episode:14,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '←']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:14,steps:3,selected_action:0,reward:0,state[[ 0.58357771  0.56304985  0.56500489  0.63636364  0.58699902  0.64418377
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5943304   0.56989247  0.55620723  0.63343109  0.5884653   0.65786901
+   0.01075269  0.00684262 -0.00879765 -0.00293255  0.00146628  0.01368524]
+ [ 0.5943304   0.56989247  0.55620723  0.63343109  0.5884653   0.65786901
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61485826  0.58651026  0.54447703  0.61485826  0.59017595  0.65102639
+   0.02052786  0.01661779 -0.01173021 -0.01857283  0.00171066 -0.00684262]]
+actNumber:0,episode:14,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '↓' '←' '←']
+ ['#' '#' '#' '#' 'o' 'x' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:14,steps:4,selected_action:3,reward:1,state[[ 0.5943304   0.56989247  0.55620723  0.63343109  0.5884653   0.65786901
+   0.01075269  0.00684262 -0.00879765 -0.00293255  0.00146628  0.01368524]
+ [ 0.5943304   0.56989247  0.55620723  0.63343109  0.5884653   0.65786901
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61485826  0.58651026  0.54447703  0.61485826  0.59017595  0.65102639
+   0.02052786  0.01661779 -0.01173021 -0.01857283  0.00171066 -0.00684262]
+ [ 0.61094819  0.59824047  0.55327468  0.60215054  0.59115347  0.65298143
+  -0.00391007  0.01173021  0.00879765 -0.01270772  0.00097752  0.00195503]]
+actNumber:0,episode:14,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '↓' '←' '←']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:14,steps:5,total_reward:1
+---------finish---------
+---------start---------
+episode:15,initialState:[[0.55229717 0.5826002  0.62072336 0.52785924 0.57086999 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.5826002  0.62072336 0.52785924 0.57086999 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.5826002  0.62072336 0.52785924 0.57086999 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.5826002  0.62072336 0.52785924 0.57086999 0.60312805
+  0.         0.         0.         0.         0.         0.        ]]
+episode:15,steps:0,selected_action:3,reward:0,state[[0.55229717 0.5826002  0.62072336 0.52785924 0.57086999 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.5826002  0.62072336 0.52785924 0.57086999 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.5826002  0.62072336 0.52785924 0.57086999 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.5826002  0.62072336 0.52785924 0.57086999 0.60312805
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:15,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']]
+episode:15,steps:1,selected_action:3,reward:0,state[[ 0.55229717  0.5826002   0.62072336  0.52785924  0.57086999  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55229717  0.5826002   0.62072336  0.52785924  0.57086999  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55229717  0.5826002   0.62072336  0.52785924  0.57086999  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55229717  0.58553275  0.60410557  0.51221896  0.56353861  0.59335288
+   0.          0.00293255 -0.01661779 -0.01564027 -0.00733138 -0.00977517]]
+actNumber:0,episode:15,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']]
+episode:15,steps:2,selected_action:3,reward:0,state[[ 0.55229717  0.5826002   0.62072336  0.52785924  0.57086999  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55229717  0.5826002   0.62072336  0.52785924  0.57086999  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55229717  0.58553275  0.60410557  0.51221896  0.56353861  0.59335288
+   0.          0.00293255 -0.01661779 -0.01564027 -0.00733138 -0.00977517]
+ [ 0.54936461  0.59824047  0.61583578  0.52492669  0.57209189  0.61485826
+  -0.00293255  0.01270772  0.0117302   0.01270772  0.00855328  0.02150538]]
+actNumber:0,episode:15,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']]
+episode:15,steps:3,selected_action:3,reward:0,state[[ 0.55229717  0.5826002   0.62072336  0.52785924  0.57086999  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55229717  0.58553275  0.60410557  0.51221896  0.56353861  0.59335288
+   0.          0.00293255 -0.01661779 -0.01564027 -0.00733138 -0.00977517]
+ [ 0.54936461  0.59824047  0.61583578  0.52492669  0.57209189  0.61485826
+  -0.00293255  0.01270772  0.0117302   0.01270772  0.00855328  0.02150538]
+ [ 0.54740958  0.60117302  0.61094819  0.52394917  0.57086999  0.61388074
+  -0.00195503  0.00293255 -0.00488759 -0.00097752 -0.0012219  -0.00097752]]
+actNumber:0,episode:15,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']]
+episode:15,steps:4,selected_action:3,reward:-1,state[[ 0.55229717  0.58553275  0.60410557  0.51221896  0.56353861  0.59335288
+   0.          0.00293255 -0.01661779 -0.01564027 -0.00733138 -0.00977517]
+ [ 0.54936461  0.59824047  0.61583578  0.52492669  0.57209189  0.61485826
+  -0.00293255  0.01270772  0.0117302   0.01270772  0.00855328  0.02150538]
+ [ 0.54740958  0.60117302  0.61094819  0.52394917  0.57086999  0.61388074
+  -0.00195503  0.00293255 -0.00488759 -0.00097752 -0.0012219  -0.00097752]
+ [ 0.56109482  0.61485826  0.60997067  0.52101662  0.57673509  0.60410557
+   0.01368524  0.01368524 -0.00097752 -0.00293255  0.0058651  -0.00977517]]
+actNumber:0,episode:15,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']]
+episode:15,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:16,initialState:[[0.53274682 0.56109482 0.58944281 0.56891496 0.56304985 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53274682 0.56109482 0.58944281 0.56891496 0.56304985 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53274682 0.56109482 0.58944281 0.56891496 0.56304985 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53274682 0.56109482 0.58944281 0.56891496 0.56304985 0.62658846
+  0.         0.         0.         0.         0.         0.        ]]
+episode:16,steps:0,selected_action:3,reward:0,state[[0.53274682 0.56109482 0.58944281 0.56891496 0.56304985 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53274682 0.56109482 0.58944281 0.56891496 0.56304985 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53274682 0.56109482 0.58944281 0.56891496 0.56304985 0.62658846
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53274682 0.56109482 0.58944281 0.56891496 0.56304985 0.62658846
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:16,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' 'x' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:16,steps:1,selected_action:3,reward:1,state[[ 0.53274682  0.56109482  0.58944281  0.56891496  0.56304985  0.62658846
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53274682  0.56109482  0.58944281  0.56891496  0.56304985  0.62658846
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53274682  0.56109482  0.58944281  0.56891496  0.56304985  0.62658846
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53861193  0.56793744  0.5601173   0.54252199  0.55229717  0.62756598
+   0.0058651   0.00684262 -0.02932551 -0.02639296 -0.01075269  0.00097752]]
+actNumber:0,episode:16,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'x' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:16,steps:2,total_reward:1
+---------finish---------
+---------start---------
+episode:17,initialState:[[0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]]
+episode:17,steps:0,selected_action:3,reward:0,state[[0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:17,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:17,steps:1,selected_action:3,reward:-1,state[[0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59726295 0.51612903 0.47214076 0.55718475 0.53567937 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.53274682 0.49071359 0.56109482 0.54960899 0.58357771
+  0.01661779 0.01661779 0.01857283 0.00391007 0.01392962 0.00097752]]
+actNumber:0,episode:17,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:17,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:18,initialState:[[0.58455523 0.61485826 0.55131965 0.51808407 0.5672043  0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.61485826 0.55131965 0.51808407 0.5672043  0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.61485826 0.55131965 0.51808407 0.5672043  0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.61485826 0.55131965 0.51808407 0.5672043  0.63734115
+  0.         0.         0.         0.         0.         0.        ]]
+episode:18,steps:0,selected_action:3,reward:0,state[[0.58455523 0.61485826 0.55131965 0.51808407 0.5672043  0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.61485826 0.55131965 0.51808407 0.5672043  0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.61485826 0.55131965 0.51808407 0.5672043  0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.61485826 0.55131965 0.51808407 0.5672043  0.63734115
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:18,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' 'x' '←' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:18,steps:1,selected_action:3,reward:0,state[[ 0.58455523  0.61485826  0.55131965  0.51808407  0.5672043   0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58455523  0.61485826  0.55131965  0.51808407  0.5672043   0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58455523  0.61485826  0.55131965  0.51808407  0.5672043   0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58944281  0.61485826  0.52101662  0.48680352  0.5530303   0.62170088
+   0.00488758  0.         -0.03030303 -0.03128055 -0.014174   -0.01564027]]
+actNumber:0,episode:18,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' 'x' '←' '←' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:18,steps:2,selected_action:3,reward:0,state[[ 0.58455523  0.61485826  0.55131965  0.51808407  0.5672043   0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58455523  0.61485826  0.55131965  0.51808407  0.5672043   0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58944281  0.61485826  0.52101662  0.48680352  0.5530303   0.62170088
+   0.00488758  0.         -0.03030303 -0.03128055 -0.014174   -0.01564027]
+ [ 0.59824047  0.62756598  0.51515152  0.49169111  0.55816227  0.62952102
+   0.00879765  0.01270772 -0.0058651   0.00488759  0.00513197  0.00782014]]
+actNumber:0,episode:18,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' 'x' '←' '←' '←' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:18,steps:3,selected_action:3,reward:0,state[[ 0.58455523  0.61485826  0.55131965  0.51808407  0.5672043   0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58944281  0.61485826  0.52101662  0.48680352  0.5530303   0.62170088
+   0.00488758  0.         -0.03030303 -0.03128055 -0.014174   -0.01564027]
+ [ 0.59824047  0.62756598  0.51515152  0.49169111  0.55816227  0.62952102
+   0.00879765  0.01270772 -0.0058651   0.00488759  0.00513197  0.00782014]
+ [ 0.59335288  0.62072336  0.47214076  0.47702835  0.54081134  0.61094819
+  -0.00488759 -0.00684262 -0.04301075 -0.01466276 -0.01735093 -0.01857283]]
+actNumber:0,episode:18,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['x' '←' '←' '←' '←' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:18,steps:4,selected_action:3,reward:-1,state[[ 0.58944281  0.61485826  0.52101662  0.48680352  0.5530303   0.62170088
+   0.00488758  0.         -0.03030303 -0.03128055 -0.014174   -0.01564027]
+ [ 0.59824047  0.62756598  0.51515152  0.49169111  0.55816227  0.62952102
+   0.00879765  0.01270772 -0.0058651   0.00488759  0.00513197  0.00782014]
+ [ 0.59335288  0.62072336  0.47214076  0.47702835  0.54081134  0.61094819
+  -0.00488759 -0.00684262 -0.04301075 -0.01466276 -0.01735093 -0.01857283]
+ [ 0.58553275  0.61876833  0.45454545  0.48680352  0.53641251  0.61388074
+  -0.00782014 -0.00195503 -0.01759531  0.00977517 -0.00439883  0.00293255]]
+actNumber:0,episode:18,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['x' '←' '←' '←' '←' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:18,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:19,initialState:[[0.60899316 0.53079179 0.48973607 0.57184751 0.55034213 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.53079179 0.48973607 0.57184751 0.55034213 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.53079179 0.48973607 0.57184751 0.55034213 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.53079179 0.48973607 0.57184751 0.55034213 0.59824047
+  0.         0.         0.         0.         0.         0.        ]]
+episode:19,steps:0,selected_action:3,reward:0,state[[0.60899316 0.53079179 0.48973607 0.57184751 0.55034213 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.53079179 0.48973607 0.57184751 0.55034213 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.53079179 0.48973607 0.57184751 0.55034213 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.53079179 0.48973607 0.57184751 0.55034213 0.59824047
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:19,step:0
+[['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:19,steps:1,selected_action:3,reward:-1,state[[ 0.60899316  0.53079179  0.48973607  0.57184751  0.55034213  0.59824047
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60899316  0.53079179  0.48973607  0.57184751  0.55034213  0.59824047
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60899316  0.53079179  0.48973607  0.57184751  0.55034213  0.59824047
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.62072336  0.54154448  0.49169111  0.55522972  0.55229717  0.58553275
+   0.01173021  0.01075269  0.00195503 -0.01661779  0.00195503 -0.01270772]]
+actNumber:0,episode:19,step:1
+[['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:19,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:20,initialState:[[0.56402737 0.62072336 0.52785924 0.48387097 0.54912023 0.61485826
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56402737 0.62072336 0.52785924 0.48387097 0.54912023 0.61485826
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56402737 0.62072336 0.52785924 0.48387097 0.54912023 0.61485826
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56402737 0.62072336 0.52785924 0.48387097 0.54912023 0.61485826
+  0.         0.         0.         0.         0.         0.        ]]
+episode:20,steps:0,selected_action:3,reward:0,state[[0.56402737 0.62072336 0.52785924 0.48387097 0.54912023 0.61485826
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56402737 0.62072336 0.52785924 0.48387097 0.54912023 0.61485826
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56402737 0.62072336 0.52785924 0.48387097 0.54912023 0.61485826
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56402737 0.62072336 0.52785924 0.48387097 0.54912023 0.61485826
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:20,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:20,steps:1,selected_action:3,reward:-1,state[[ 0.56402737  0.62072336  0.52785924  0.48387097  0.54912023  0.61485826
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56402737  0.62072336  0.52785924  0.48387097  0.54912023  0.61485826
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56402737  0.62072336  0.52785924  0.48387097  0.54912023  0.61485826
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56402737  0.61974585  0.51124145  0.48289345  0.54447703  0.60899316
+   0.         -0.00097752 -0.01661779 -0.00097752 -0.00464321 -0.0058651 ]]
+actNumber:0,episode:20,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:20,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:21,initialState:[[0.5483871  0.57771261 0.61876833 0.51808407 0.56573803 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5483871  0.57771261 0.61876833 0.51808407 0.56573803 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5483871  0.57771261 0.61876833 0.51808407 0.56573803 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5483871  0.57771261 0.61876833 0.51808407 0.56573803 0.5943304
+  0.         0.         0.         0.         0.         0.        ]]
+episode:21,steps:0,selected_action:3,reward:0,state[[0.5483871  0.57771261 0.61876833 0.51808407 0.56573803 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5483871  0.57771261 0.61876833 0.51808407 0.56573803 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5483871  0.57771261 0.61876833 0.51808407 0.56573803 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5483871  0.57771261 0.61876833 0.51808407 0.56573803 0.5943304
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:21,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:21,steps:1,selected_action:3,reward:0,state[[ 0.5483871   0.57771261  0.61876833  0.51808407  0.56573803  0.5943304
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5483871   0.57771261  0.61876833  0.51808407  0.56573803  0.5943304
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5483871   0.57771261  0.61876833  0.51808407  0.56573803  0.5943304
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54252199  0.58748778  0.61779081  0.51906158  0.56671554  0.61094819
+  -0.0058651   0.00977517 -0.00097752  0.00097752  0.00097752  0.01661779]]
+actNumber:0,episode:21,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:21,steps:2,selected_action:3,reward:0,state[[ 0.5483871   0.57771261  0.61876833  0.51808407  0.56573803  0.5943304
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5483871   0.57771261  0.61876833  0.51808407  0.56573803  0.5943304
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54252199  0.58748778  0.61779081  0.51906158  0.56671554  0.61094819
+  -0.0058651   0.00977517 -0.00097752  0.00097752  0.00097752  0.01661779]
+ [ 0.54936461  0.59139785  0.60703812  0.50635386  0.56353861  0.59530792
+   0.00684262  0.00391007 -0.01075269 -0.01270772 -0.00317693 -0.01564027]]
+actNumber:0,episode:21,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:21,steps:3,selected_action:3,reward:0,state[[ 0.5483871   0.57771261  0.61876833  0.51808407  0.56573803  0.5943304
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54252199  0.58748778  0.61779081  0.51906158  0.56671554  0.61094819
+  -0.0058651   0.00977517 -0.00097752  0.00097752  0.00097752  0.01661779]
+ [ 0.54936461  0.59139785  0.60703812  0.50635386  0.56353861  0.59530792
+   0.00684262  0.00391007 -0.01075269 -0.01270772 -0.00317693 -0.01564027]
+ [ 0.53274682  0.59530792  0.59237537  0.50146628  0.5554741   0.60801564
+  -0.01661779  0.00391007 -0.01466276 -0.00488758 -0.00806452  0.01270772]]
+actNumber:0,episode:21,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:21,steps:4,selected_action:3,reward:0,state[[ 0.54252199  0.58748778  0.61779081  0.51906158  0.56671554  0.61094819
+  -0.0058651   0.00977517 -0.00097752  0.00097752  0.00097752  0.01661779]
+ [ 0.54936461  0.59139785  0.60703812  0.50635386  0.56353861  0.59530792
+   0.00684262  0.00391007 -0.01075269 -0.01270772 -0.00317693 -0.01564027]
+ [ 0.53274682  0.59530792  0.59237537  0.50146628  0.5554741   0.60801564
+  -0.01661779  0.00391007 -0.01466276 -0.00488758 -0.00806452  0.01270772]
+ [ 0.54447703  0.60801564  0.59237537  0.50146628  0.56158358  0.60410557
+   0.0117302   0.01270772  0.          0.          0.00610948 -0.00391007]]
+actNumber:0,episode:21,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:21,steps:5,selected_action:3,reward:0,state[[ 0.54936461  0.59139785  0.60703812  0.50635386  0.56353861  0.59530792
+   0.00684262  0.00391007 -0.01075269 -0.01270772 -0.00317693 -0.01564027]
+ [ 0.53274682  0.59530792  0.59237537  0.50146628  0.5554741   0.60801564
+  -0.01661779  0.00391007 -0.01466276 -0.00488758 -0.00806452  0.01270772]
+ [ 0.54447703  0.60801564  0.59237537  0.50146628  0.56158358  0.60410557
+   0.0117302   0.01270772  0.          0.          0.00610948 -0.00391007]
+ [ 0.53470186  0.60703812  0.58944281  0.50635386  0.55938416  0.61388074
+  -0.00977517 -0.00097752 -0.00293255  0.00488758 -0.00219941  0.00977517]]
+actNumber:0,episode:21,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:21,steps:6,selected_action:3,reward:-1,state[[ 0.53274682  0.59530792  0.59237537  0.50146628  0.5554741   0.60801564
+  -0.01661779  0.00391007 -0.01466276 -0.00488758 -0.00806452  0.01270772]
+ [ 0.54447703  0.60801564  0.59237537  0.50146628  0.56158358  0.60410557
+   0.0117302   0.01270772  0.          0.          0.00610948 -0.00391007]
+ [ 0.53470186  0.60703812  0.58944281  0.50635386  0.55938416  0.61388074
+  -0.00977517 -0.00097752 -0.00293255  0.00488758 -0.00219941  0.00977517]
+ [ 0.54740958  0.62365591  0.59824047  0.51612903  0.57135875  0.61681329
+   0.01270772  0.01661779  0.00879765  0.00977517  0.01197459  0.00293255]]
+actNumber:0,episode:21,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:21,steps:7,total_reward:-1
+---------finish---------
+---------start---------
+episode:22,initialState:[[0.58651026 0.55913978 0.52688172 0.59042033 0.56573803 0.6344086
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58651026 0.55913978 0.52688172 0.59042033 0.56573803 0.6344086
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58651026 0.55913978 0.52688172 0.59042033 0.56573803 0.6344086
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58651026 0.55913978 0.52688172 0.59042033 0.56573803 0.6344086
+  0.         0.         0.         0.         0.         0.        ]]
+episode:22,steps:0,selected_action:3,reward:0,state[[0.58651026 0.55913978 0.52688172 0.59042033 0.56573803 0.6344086
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58651026 0.55913978 0.52688172 0.59042033 0.56573803 0.6344086
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58651026 0.55913978 0.52688172 0.59042033 0.56573803 0.6344086
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58651026 0.55913978 0.52688172 0.59042033 0.56573803 0.6344086
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:22,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:22,steps:1,selected_action:3,reward:0,state[[ 0.58651026  0.55913978  0.52688172  0.59042033  0.56573803  0.6344086
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58651026  0.55913978  0.52688172  0.59042033  0.56573803  0.6344086
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58651026  0.55913978  0.52688172  0.59042033  0.56573803  0.6344086
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59921799  0.58064516  0.50830889  0.56207234  0.56256109  0.62365591
+   0.01270772  0.02150538 -0.01857283 -0.028348   -0.00317693 -0.01075269]]
+actNumber:0,episode:22,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:22,steps:2,selected_action:3,reward:0,state[[ 0.58651026  0.55913978  0.52688172  0.59042033  0.56573803  0.6344086
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58651026  0.55913978  0.52688172  0.59042033  0.56573803  0.6344086
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59921799  0.58064516  0.50830889  0.56207234  0.56256109  0.62365591
+   0.01270772  0.02150538 -0.01857283 -0.028348   -0.00317693 -0.01075269]
+ [ 0.6001955   0.5826002   0.47605083  0.53176931  0.54765396  0.62072336
+   0.00097752  0.00195504 -0.03225806 -0.03030303 -0.01490714 -0.00293255]]
+actNumber:0,episode:22,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:22,steps:3,selected_action:3,reward:0,state[[ 0.58651026  0.55913978  0.52688172  0.59042033  0.56573803  0.6344086
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59921799  0.58064516  0.50830889  0.56207234  0.56256109  0.62365591
+   0.01270772  0.02150538 -0.01857283 -0.028348   -0.00317693 -0.01075269]
+ [ 0.6001955   0.5826002   0.47605083  0.53176931  0.54765396  0.62072336
+   0.00097752  0.00195504 -0.03225806 -0.03030303 -0.01490714 -0.00293255]
+ [ 0.61583578  0.60899316  0.48093842  0.51221896  0.55449658  0.62561095
+   0.01564027  0.02639296  0.00488758 -0.01955034  0.00684262  0.00488758]]
+actNumber:0,episode:22,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:22,steps:4,selected_action:3,reward:0,state[[ 0.59921799  0.58064516  0.50830889  0.56207234  0.56256109  0.62365591
+   0.01270772  0.02150538 -0.01857283 -0.028348   -0.00317693 -0.01075269]
+ [ 0.6001955   0.5826002   0.47605083  0.53176931  0.54765396  0.62072336
+   0.00097752  0.00195504 -0.03225806 -0.03030303 -0.01490714 -0.00293255]
+ [ 0.61583578  0.60899316  0.48093842  0.51221896  0.55449658  0.62561095
+   0.01564027  0.02639296  0.00488758 -0.01955034  0.00684262  0.00488758]
+ [ 0.61388074  0.60997067  0.46725318  0.48093842  0.54301075  0.61192571
+  -0.00195503  0.00097752 -0.01368524 -0.03128055 -0.01148583 -0.01368524]]
+actNumber:0,episode:22,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:22,steps:5,selected_action:3,reward:-1,state[[ 0.6001955   0.5826002   0.47605083  0.53176931  0.54765396  0.62072336
+   0.00097752  0.00195504 -0.03225806 -0.03030303 -0.01490714 -0.00293255]
+ [ 0.61583578  0.60899316  0.48093842  0.51221896  0.55449658  0.62561095
+   0.01564027  0.02639296  0.00488758 -0.01955034  0.00684262  0.00488758]
+ [ 0.61388074  0.60997067  0.46725318  0.48093842  0.54301075  0.61192571
+  -0.00195503  0.00097752 -0.01368524 -0.03128055 -0.01148583 -0.01368524]
+ [ 0.60606061  0.60997067  0.46920821  0.48093842  0.54154448  0.60899316
+  -0.00782014  0.          0.00195503  0.         -0.00146628 -0.00293255]]
+actNumber:0,episode:22,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:22,steps:6,total_reward:-1
+---------finish---------
+---------start---------
+episode:23,initialState:[[0.61583578 0.59139785 0.46138807 0.54252199 0.55278592 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61583578 0.59139785 0.46138807 0.54252199 0.55278592 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61583578 0.59139785 0.46138807 0.54252199 0.55278592 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61583578 0.59139785 0.46138807 0.54252199 0.55278592 0.60801564
+  0.         0.         0.         0.         0.         0.        ]]
+episode:23,steps:0,selected_action:3,reward:0,state[[0.61583578 0.59139785 0.46138807 0.54252199 0.55278592 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61583578 0.59139785 0.46138807 0.54252199 0.55278592 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61583578 0.59139785 0.46138807 0.54252199 0.55278592 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61583578 0.59139785 0.46138807 0.54252199 0.55278592 0.60801564
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:23,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:23,steps:1,selected_action:3,reward:0,state[[ 0.61583578  0.59139785  0.46138807  0.54252199  0.55278592  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61583578  0.59139785  0.46138807  0.54252199  0.55278592  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61583578  0.59139785  0.46138807  0.54252199  0.55278592  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61779081  0.59530792  0.46236559  0.5200391   0.54887586  0.60606061
+   0.00195503  0.00391007  0.00097752 -0.02248289 -0.00391007 -0.00195503]]
+actNumber:0,episode:23,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:23,steps:2,selected_action:3,reward:-1,state[[ 0.61583578  0.59139785  0.46138807  0.54252199  0.55278592  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61583578  0.59139785  0.46138807  0.54252199  0.55278592  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61779081  0.59530792  0.46236559  0.5200391   0.54887586  0.60606061
+   0.00195503  0.00391007  0.00097752 -0.02248289 -0.00391007 -0.00195503]
+ [ 0.61681329  0.59530792  0.46432063  0.50537634  0.54545455  0.60312805
+  -0.00097752  0.          0.00195503 -0.01466276 -0.00342131 -0.00293255]]
+actNumber:0,episode:23,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:23,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:24,initialState:[[0.60215054 0.51319648 0.47800586 0.5659824  0.53983382 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60215054 0.51319648 0.47800586 0.5659824  0.53983382 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60215054 0.51319648 0.47800586 0.5659824  0.53983382 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60215054 0.51319648 0.47800586 0.5659824  0.53983382 0.58162268
+  0.         0.         0.         0.         0.         0.        ]]
+episode:24,steps:0,selected_action:3,reward:0,state[[0.60215054 0.51319648 0.47800586 0.5659824  0.53983382 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60215054 0.51319648 0.47800586 0.5659824  0.53983382 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60215054 0.51319648 0.47800586 0.5659824  0.53983382 0.58162268
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60215054 0.51319648 0.47800586 0.5659824  0.53983382 0.58162268
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:24,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:24,steps:1,selected_action:3,reward:-1,state[[ 0.60215054  0.51319648  0.47800586  0.5659824   0.53983382  0.58162268
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60215054  0.51319648  0.47800586  0.5659824   0.53983382  0.58162268
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60215054  0.51319648  0.47800586  0.5659824   0.53983382  0.58162268
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59628543  0.50928641  0.46529814  0.53861193  0.52737048  0.5659824
+  -0.0058651  -0.00391007 -0.01270772 -0.02737048 -0.01246334 -0.01564027]]
+actNumber:0,episode:24,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:24,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:25,initialState:[[0.56695992 0.60215054 0.55327468 0.53958944 0.56549365 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56695992 0.60215054 0.55327468 0.53958944 0.56549365 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56695992 0.60215054 0.55327468 0.53958944 0.56549365 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56695992 0.60215054 0.55327468 0.53958944 0.56549365 0.61876833
+  0.         0.         0.         0.         0.         0.        ]]
+episode:25,steps:0,selected_action:3,reward:0,state[[0.56695992 0.60215054 0.55327468 0.53958944 0.56549365 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56695992 0.60215054 0.55327468 0.53958944 0.56549365 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56695992 0.60215054 0.55327468 0.53958944 0.56549365 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56695992 0.60215054 0.55327468 0.53958944 0.56549365 0.61876833
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:25,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:25,steps:1,selected_action:3,reward:0,state[[ 0.56695992  0.60215054  0.55327468  0.53958944  0.56549365  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56695992  0.60215054  0.55327468  0.53958944  0.56549365  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56695992  0.60215054  0.55327468  0.53958944  0.56549365  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58651026  0.61388074  0.52883676  0.50733138  0.55913978  0.61094819
+   0.01955034  0.0117302  -0.02443793 -0.03225806 -0.00635386 -0.00782014]]
+actNumber:0,episode:25,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:25,steps:2,selected_action:3,reward:0,state[[ 0.56695992  0.60215054  0.55327468  0.53958944  0.56549365  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56695992  0.60215054  0.55327468  0.53958944  0.56549365  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58651026  0.61388074  0.52883676  0.50733138  0.55913978  0.61094819
+   0.01955034  0.0117302  -0.02443793 -0.03225806 -0.00635386 -0.00782014]
+ [ 0.59139785  0.61485826  0.49462366  0.47214076  0.54325513  0.59921799
+   0.00488759  0.00097752 -0.0342131  -0.03519062 -0.01588465 -0.01173021]]
+actNumber:0,episode:25,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:25,steps:3,selected_action:3,reward:0,state[[ 0.56695992  0.60215054  0.55327468  0.53958944  0.56549365  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58651026  0.61388074  0.52883676  0.50733138  0.55913978  0.61094819
+   0.01955034  0.0117302  -0.02443793 -0.03225806 -0.00635386 -0.00782014]
+ [ 0.59139785  0.61485826  0.49462366  0.47214076  0.54325513  0.59921799
+   0.00488759  0.00097752 -0.0342131  -0.03519062 -0.01588465 -0.01173021]
+ [ 0.58651026  0.60997067  0.46236559  0.46041056  0.52981427  0.59726295
+  -0.00488759 -0.00488759 -0.03225807 -0.0117302  -0.01344086 -0.00195503]]
+actNumber:0,episode:25,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:25,steps:4,selected_action:3,reward:-1,state[[ 0.58651026  0.61388074  0.52883676  0.50733138  0.55913978  0.61094819
+   0.01955034  0.0117302  -0.02443793 -0.03225806 -0.00635386 -0.00782014]
+ [ 0.59139785  0.61485826  0.49462366  0.47214076  0.54325513  0.59921799
+   0.00488759  0.00097752 -0.0342131  -0.03519062 -0.01588465 -0.01173021]
+ [ 0.58651026  0.60997067  0.46236559  0.46041056  0.52981427  0.59726295
+  -0.00488759 -0.00488759 -0.03225807 -0.0117302  -0.01344086 -0.00195503]
+ [ 0.58357771  0.61192571  0.4516129   0.46920821  0.52908113  0.59921799
+  -0.00293255  0.00195503 -0.01075269  0.00879765 -0.00073314  0.00195503]]
+actNumber:0,episode:25,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:25,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:26,initialState:[[0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]]
+episode:26,steps:0,selected_action:3,reward:0,state[[0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:26,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:26,steps:1,selected_action:3,reward:0,state[[0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53665689 0.59042033 0.60508309 0.52394917 0.56402737 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54447703 0.60899316 0.60703812 0.53176931 0.5730694  0.64809384
+  0.00782014 0.01857283 0.00195503 0.00782014 0.00904203 0.02541544]]
+actNumber:0,episode:26,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:26,steps:2,selected_action:3,reward:0,state[[ 0.53665689  0.59042033  0.60508309  0.52394917  0.56402737  0.6226784
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53665689  0.59042033  0.60508309  0.52394917  0.56402737  0.6226784
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54447703  0.60899316  0.60703812  0.53176931  0.5730694   0.64809384
+   0.00782014  0.01857283  0.00195503  0.00782014  0.00904203  0.02541544]
+ [ 0.55229717  0.61485826  0.5943304   0.5200391   0.57038123  0.64809384
+   0.00782014  0.0058651  -0.01270772 -0.01173021 -0.00268817  0.        ]]
+actNumber:0,episode:26,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:26,steps:3,selected_action:3,reward:0,state[[ 0.53665689  0.59042033  0.60508309  0.52394917  0.56402737  0.6226784
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54447703  0.60899316  0.60703812  0.53176931  0.5730694   0.64809384
+   0.00782014  0.01857283  0.00195503  0.00782014  0.00904203  0.02541544]
+ [ 0.55229717  0.61485826  0.5943304   0.5200391   0.57038123  0.64809384
+   0.00782014  0.0058651  -0.01270772 -0.01173021 -0.00268817  0.        ]
+ [ 0.57673509  0.63538612  0.59335288  0.52101662  0.58162268  0.64125122
+   0.02443793  0.02052786 -0.00097752  0.00097752  0.01124145 -0.00684262]]
+actNumber:0,episode:26,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:26,steps:4,selected_action:1,reward:0,state[[ 0.54447703  0.60899316  0.60703812  0.53176931  0.5730694   0.64809384
+   0.00782014  0.01857283  0.00195503  0.00782014  0.00904203  0.02541544]
+ [ 0.55229717  0.61485826  0.5943304   0.5200391   0.57038123  0.64809384
+   0.00782014  0.0058651  -0.01270772 -0.01173021 -0.00268817  0.        ]
+ [ 0.57673509  0.63538612  0.59335288  0.52101662  0.58162268  0.64125122
+   0.02443793  0.02052786 -0.00097752  0.00097752  0.01124145 -0.00684262]
+ [ 0.56793744  0.62561095  0.56793744  0.51124145  0.56818182  0.63734115
+  -0.00879765 -0.00977517 -0.02541544 -0.00977517 -0.01344086 -0.00391007]]
+actNumber:0,episode:26,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:26,steps:5,selected_action:3,reward:0,state[[ 0.55229717  0.61485826  0.5943304   0.5200391   0.57038123  0.64809384
+   0.00782014  0.0058651  -0.01270772 -0.01173021 -0.00268817  0.        ]
+ [ 0.57673509  0.63538612  0.59335288  0.52101662  0.58162268  0.64125122
+   0.02443793  0.02052786 -0.00097752  0.00097752  0.01124145 -0.00684262]
+ [ 0.56793744  0.62561095  0.56793744  0.51124145  0.56818182  0.63734115
+  -0.00879765 -0.00977517 -0.02541544 -0.00977517 -0.01344086 -0.00391007]
+ [ 0.59824047  0.63929619  0.56207234  0.51319648  0.57820137  0.63734115
+   0.03030303  0.01368524 -0.0058651   0.00195503  0.01001955  0.        ]]
+actNumber:0,episode:26,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:26,steps:6,selected_action:3,reward:0,state[[ 0.57673509  0.63538612  0.59335288  0.52101662  0.58162268  0.64125122
+   0.02443793  0.02052786 -0.00097752  0.00097752  0.01124145 -0.00684262]
+ [ 0.56793744  0.62561095  0.56793744  0.51124145  0.56818182  0.63734115
+  -0.00879765 -0.00977517 -0.02541544 -0.00977517 -0.01344086 -0.00391007]
+ [ 0.59824047  0.63929619  0.56207234  0.51319648  0.57820137  0.63734115
+   0.03030303  0.01368524 -0.0058651   0.00195503  0.01001955  0.        ]
+ [ 0.58748778  0.63343109  0.54154448  0.51515152  0.56940371  0.64125122
+  -0.01075269 -0.0058651  -0.02052786  0.00195503 -0.00879765  0.00391007]]
+actNumber:0,episode:26,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:26,steps:7,selected_action:3,reward:-1,state[[ 0.56793744  0.62561095  0.56793744  0.51124145  0.56818182  0.63734115
+  -0.00879765 -0.00977517 -0.02541544 -0.00977517 -0.01344086 -0.00391007]
+ [ 0.59824047  0.63929619  0.56207234  0.51319648  0.57820137  0.63734115
+   0.03030303  0.01368524 -0.0058651   0.00195503  0.01001955  0.        ]
+ [ 0.58748778  0.63343109  0.54154448  0.51515152  0.56940371  0.64125122
+  -0.01075269 -0.0058651  -0.02052786  0.00195503 -0.00879765  0.00391007]
+ [ 0.60312805  0.65004888  0.53665689  0.52883676  0.57966764  0.63929619
+   0.01564027  0.01661779 -0.00488759  0.01368524  0.01026393 -0.00195503]]
+actNumber:0,episode:26,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:26,steps:8,total_reward:-1
+---------finish---------
+---------start---------
+episode:27,initialState:[[0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]]
+episode:27,steps:0,selected_action:3,reward:0,state[[0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:27,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:27,steps:1,selected_action:3,reward:0,state[[0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.62561095 0.58455523 0.53079179 0.60899316 0.58748778 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63343109 0.59628543 0.53665689 0.61192571 0.59457478 0.65493646
+  0.00782014 0.0117302  0.0058651  0.00293255 0.007087   0.0117302 ]]
+actNumber:0,episode:27,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:27,steps:2,selected_action:3,reward:0,state[[ 0.62561095  0.58455523  0.53079179  0.60899316  0.58748778  0.64320626
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.62561095  0.58455523  0.53079179  0.60899316  0.58748778  0.64320626
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.63343109  0.59628543  0.53665689  0.61192571  0.59457478  0.65493646
+   0.00782014  0.0117302   0.0058651   0.00293255  0.007087    0.0117302 ]
+ [ 0.64222874  0.60508309  0.53176931  0.59139785  0.59261975  0.64222874
+   0.00879765  0.00879765 -0.00488758 -0.02052786 -0.00195503 -0.01270772]]
+actNumber:0,episode:27,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:27,steps:3,selected_action:3,reward:0,state[[ 0.62561095  0.58455523  0.53079179  0.60899316  0.58748778  0.64320626
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.63343109  0.59628543  0.53665689  0.61192571  0.59457478  0.65493646
+   0.00782014  0.0117302   0.0058651   0.00293255  0.007087    0.0117302 ]
+ [ 0.64222874  0.60508309  0.53176931  0.59139785  0.59261975  0.64222874
+   0.00879765  0.00879765 -0.00488758 -0.02052786 -0.00195503 -0.01270772]
+ [ 0.63831867  0.60508309  0.52297165  0.57282502  0.58479961  0.63538612
+  -0.00391007  0.         -0.00879765 -0.01857283 -0.00782014 -0.00684262]]
+actNumber:0,episode:27,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:27,steps:4,selected_action:3,reward:-1,state[[ 0.63343109  0.59628543  0.53665689  0.61192571  0.59457478  0.65493646
+   0.00782014  0.0117302   0.0058651   0.00293255  0.007087    0.0117302 ]
+ [ 0.64222874  0.60508309  0.53176931  0.59139785  0.59261975  0.64222874
+   0.00879765  0.00879765 -0.00488758 -0.02052786 -0.00195503 -0.01270772]
+ [ 0.63831867  0.60508309  0.52297165  0.57282502  0.58479961  0.63538612
+  -0.00391007  0.         -0.00879765 -0.01857283 -0.00782014 -0.00684262]
+ [ 0.65004888  0.61583578  0.53665689  0.57380254  0.59408602  0.63343109
+   0.01173021  0.01075269  0.01368524  0.00097752  0.00928641 -0.00195503]]
+actNumber:0,episode:27,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:27,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:28,initialState:[[0.51124145 0.53372434 0.57184751 0.46725318 0.52101662 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51124145 0.53372434 0.57184751 0.46725318 0.52101662 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51124145 0.53372434 0.57184751 0.46725318 0.52101662 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51124145 0.53372434 0.57184751 0.46725318 0.52101662 0.5542522
+  0.         0.         0.         0.         0.         0.        ]]
+episode:28,steps:0,selected_action:3,reward:0,state[[0.51124145 0.53372434 0.57184751 0.46725318 0.52101662 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51124145 0.53372434 0.57184751 0.46725318 0.52101662 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51124145 0.53372434 0.57184751 0.46725318 0.52101662 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51124145 0.53372434 0.57184751 0.46725318 0.52101662 0.5542522
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:28,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:28,steps:1,selected_action:0,reward:0,state[[ 0.51124145  0.53372434  0.57184751  0.46725318  0.52101662  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51124145  0.53372434  0.57184751  0.46725318  0.52101662  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51124145  0.53372434  0.57184751  0.46725318  0.52101662  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51612903  0.55327468  0.57086999  0.46334311  0.5259042   0.56402737
+   0.00488759  0.01955034 -0.00097752 -0.00391007  0.00488758  0.00977517]]
+actNumber:0,episode:28,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '↓' '←' '#' '#']
+ ['#' '#' '#' '#' 'x' '#' '#' '#']]
+episode:28,steps:2,selected_action:3,reward:0,state[[ 0.51124145  0.53372434  0.57184751  0.46725318  0.52101662  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51124145  0.53372434  0.57184751  0.46725318  0.52101662  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51612903  0.55327468  0.57086999  0.46334311  0.5259042   0.56402737
+   0.00488759  0.01955034 -0.00097752 -0.00391007  0.00488758  0.00977517]
+ [ 0.51515152  0.53470186  0.58064516  0.47116325  0.52541545  0.5601173
+  -0.00097752 -0.01857283  0.00977517  0.00782014 -0.00048876 -0.00391007]]
+actNumber:0,episode:28,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '↓' '←' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']]
+episode:28,steps:3,selected_action:3,reward:0,state[[ 0.51124145  0.53372434  0.57184751  0.46725318  0.52101662  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51612903  0.55327468  0.57086999  0.46334311  0.5259042   0.56402737
+   0.00488759  0.01955034 -0.00097752 -0.00391007  0.00488758  0.00977517]
+ [ 0.51515152  0.53470186  0.58064516  0.47116325  0.52541545  0.5601173
+  -0.00097752 -0.01857283  0.00977517  0.00782014 -0.00048876 -0.00391007]
+ [ 0.51612903  0.54740958  0.56989247  0.46138807  0.52370479  0.56304985
+   0.00097752  0.01270772 -0.01075269 -0.00977517 -0.00171066  0.00293255]]
+actNumber:0,episode:28,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '↓' '←' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']]
+episode:28,steps:4,selected_action:3,reward:0,state[[ 0.51612903  0.55327468  0.57086999  0.46334311  0.5259042   0.56402737
+   0.00488759  0.01955034 -0.00097752 -0.00391007  0.00488758  0.00977517]
+ [ 0.51515152  0.53470186  0.58064516  0.47116325  0.52541545  0.5601173
+  -0.00097752 -0.01857283  0.00977517  0.00782014 -0.00048876 -0.00391007]
+ [ 0.51612903  0.54740958  0.56989247  0.46138807  0.52370479  0.56304985
+   0.00097752  0.01270772 -0.01075269 -0.00977517 -0.00171066  0.00293255]
+ [ 0.52199414  0.56304985  0.56304985  0.45454545  0.52565982  0.56500489
+   0.0058651   0.01564027 -0.00684262 -0.00684262  0.00195503  0.00195504]]
+actNumber:0,episode:28,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '↓' '←' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']]
+episode:28,steps:5,selected_action:3,reward:0,state[[ 0.51515152  0.53470186  0.58064516  0.47116325  0.52541545  0.5601173
+  -0.00097752 -0.01857283  0.00977517  0.00782014 -0.00048876 -0.00391007]
+ [ 0.51612903  0.54740958  0.56989247  0.46138807  0.52370479  0.56304985
+   0.00097752  0.01270772 -0.01075269 -0.00977517 -0.00171066  0.00293255]
+ [ 0.52199414  0.56304985  0.56304985  0.45454545  0.52565982  0.56500489
+   0.0058651   0.01564027 -0.00684262 -0.00684262  0.00195503  0.00195504]
+ [ 0.52688172  0.57771261  0.5601173   0.45259042  0.52932551  0.56304985
+   0.00488758  0.01466276 -0.00293255 -0.00195503  0.00366569 -0.00195504]]
+actNumber:0,episode:28,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '↓' '←' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']]
+episode:28,steps:6,selected_action:3,reward:-1,state[[ 0.51612903  0.54740958  0.56989247  0.46138807  0.52370479  0.56304985
+   0.00097752  0.01270772 -0.01075269 -0.00977517 -0.00171066  0.00293255]
+ [ 0.52199414  0.56304985  0.56304985  0.45454545  0.52565982  0.56500489
+   0.0058651   0.01564027 -0.00684262 -0.00684262  0.00195503  0.00195504]
+ [ 0.52688172  0.57771261  0.5601173   0.45259042  0.52932551  0.56304985
+   0.00488758  0.01466276 -0.00293255 -0.00195503  0.00366569 -0.00195504]
+ [ 0.52883676  0.58455523  0.55816227  0.45356794  0.53128055  0.56402737
+   0.00195504  0.00684262 -0.00195503  0.00097752  0.00195503  0.00097752]]
+actNumber:0,episode:28,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '↓' '←' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']]
+episode:28,steps:7,total_reward:-1
+---------finish---------
+---------start---------
+episode:29,initialState:[[0.55816227 0.61094819 0.49364614 0.46920821 0.5329912  0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.61094819 0.49364614 0.46920821 0.5329912  0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.61094819 0.49364614 0.46920821 0.5329912  0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.61094819 0.49364614 0.46920821 0.5329912  0.58357771
+  0.         0.         0.         0.         0.         0.        ]]
+episode:29,steps:0,selected_action:3,reward:-1,state[[0.55816227 0.61094819 0.49364614 0.46920821 0.5329912  0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.61094819 0.49364614 0.46920821 0.5329912  0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.61094819 0.49364614 0.46920821 0.5329912  0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.61094819 0.49364614 0.46920821 0.5329912  0.58357771
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:29,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:29,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:30,initialState:[[0.55718475 0.58748778 0.53274682 0.5200391  0.54936461 0.59726295
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.58748778 0.53274682 0.5200391  0.54936461 0.59726295
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.58748778 0.53274682 0.5200391  0.54936461 0.59726295
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.58748778 0.53274682 0.5200391  0.54936461 0.59726295
+  0.         0.         0.         0.         0.         0.        ]]
+episode:30,steps:0,selected_action:3,reward:0,state[[0.55718475 0.58748778 0.53274682 0.5200391  0.54936461 0.59726295
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.58748778 0.53274682 0.5200391  0.54936461 0.59726295
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.58748778 0.53274682 0.5200391  0.54936461 0.59726295
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.58748778 0.53274682 0.5200391  0.54936461 0.59726295
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:30,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:30,steps:1,selected_action:3,reward:0,state[[ 0.55718475  0.58748778  0.53274682  0.5200391   0.54936461  0.59726295
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55718475  0.58748778  0.53274682  0.5200391   0.54936461  0.59726295
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55718475  0.58748778  0.53274682  0.5200391   0.54936461  0.59726295
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.60410557  0.51515152  0.49266862  0.54789834  0.59335288
+   0.02248289  0.01661779 -0.01759531 -0.02737048 -0.00146628 -0.00391007]]
+actNumber:0,episode:30,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:30,steps:2,selected_action:3,reward:0,state[[ 0.55718475  0.58748778  0.53274682  0.5200391   0.54936461  0.59726295
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55718475  0.58748778  0.53274682  0.5200391   0.54936461  0.59726295
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.60410557  0.51515152  0.49266862  0.54789834  0.59335288
+   0.02248289  0.01661779 -0.01759531 -0.02737048 -0.00146628 -0.00391007]
+ [ 0.5943304   0.61876833  0.50244379  0.47605083  0.54789834  0.59237537
+   0.01466276  0.01466276 -0.01270772 -0.01661779  0.         -0.00097752]]
+actNumber:0,episode:30,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:30,steps:3,selected_action:3,reward:0,state[[ 0.55718475  0.58748778  0.53274682  0.5200391   0.54936461  0.59726295
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.60410557  0.51515152  0.49266862  0.54789834  0.59335288
+   0.02248289  0.01661779 -0.01759531 -0.02737048 -0.00146628 -0.00391007]
+ [ 0.5943304   0.61876833  0.50244379  0.47605083  0.54789834  0.59237537
+   0.01466276  0.01466276 -0.01270772 -0.01661779  0.         -0.00097752]
+ [ 0.59921799  0.62561095  0.48387097  0.47800586  0.54667644  0.59530792
+   0.00488758  0.00684262 -0.01857282  0.00195503 -0.0012219   0.00293255]]
+actNumber:0,episode:30,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:30,steps:4,selected_action:3,reward:-1,state[[ 0.57966764  0.60410557  0.51515152  0.49266862  0.54789834  0.59335288
+   0.02248289  0.01661779 -0.01759531 -0.02737048 -0.00146628 -0.00391007]
+ [ 0.5943304   0.61876833  0.50244379  0.47605083  0.54789834  0.59237537
+   0.01466276  0.01466276 -0.01270772 -0.01661779  0.         -0.00097752]
+ [ 0.59921799  0.62561095  0.48387097  0.47800586  0.54667644  0.59530792
+   0.00488758  0.00684262 -0.01857282  0.00195503 -0.0012219   0.00293255]
+ [ 0.5943304   0.62365591  0.46725318  0.48191593  0.54178886  0.59628543
+  -0.00488758 -0.00195503 -0.01661779  0.00391007 -0.00488759  0.00097752]]
+actNumber:0,episode:30,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:30,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:31,initialState:[[0.53958944 0.61094819 0.54643206 0.46920821 0.54154448 0.58455523
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.61094819 0.54643206 0.46920821 0.54154448 0.58455523
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.61094819 0.54643206 0.46920821 0.54154448 0.58455523
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.61094819 0.54643206 0.46920821 0.54154448 0.58455523
+  0.         0.         0.         0.         0.         0.        ]]
+episode:31,steps:0,selected_action:3,reward:-1,state[[0.53958944 0.61094819 0.54643206 0.46920821 0.54154448 0.58455523
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.61094819 0.54643206 0.46920821 0.54154448 0.58455523
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.61094819 0.54643206 0.46920821 0.54154448 0.58455523
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.61094819 0.54643206 0.46920821 0.54154448 0.58455523
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:31,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:31,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:32,initialState:[[0.59824047 0.52101662 0.46725318 0.58553275 0.54301075 0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59824047 0.52101662 0.46725318 0.58553275 0.54301075 0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59824047 0.52101662 0.46725318 0.58553275 0.54301075 0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59824047 0.52101662 0.46725318 0.58553275 0.54301075 0.58357771
+  0.         0.         0.         0.         0.         0.        ]]
+episode:32,steps:0,selected_action:3,reward:0,state[[0.59824047 0.52101662 0.46725318 0.58553275 0.54301075 0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59824047 0.52101662 0.46725318 0.58553275 0.54301075 0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59824047 0.52101662 0.46725318 0.58553275 0.54301075 0.58357771
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59824047 0.52101662 0.46725318 0.58553275 0.54301075 0.58357771
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:32,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:32,steps:1,selected_action:3,reward:0,state[[ 0.59824047  0.52101662  0.46725318  0.58553275  0.54301075  0.58357771
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59824047  0.52101662  0.46725318  0.58553275  0.54301075  0.58357771
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59824047  0.52101662  0.46725318  0.58553275  0.54301075  0.58357771
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59335288  0.51710655  0.45063539  0.56109482  0.53054741  0.58162268
+  -0.00488759 -0.00391007 -0.01661779 -0.02443793 -0.01246334 -0.00195504]]
+actNumber:0,episode:32,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:32,steps:2,selected_action:3,reward:0,state[[ 0.59824047  0.52101662  0.46725318  0.58553275  0.54301075  0.58357771
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59824047  0.52101662  0.46725318  0.58553275  0.54301075  0.58357771
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59335288  0.51710655  0.45063539  0.56109482  0.53054741  0.58162268
+  -0.00488759 -0.00391007 -0.01661779 -0.02443793 -0.01246334 -0.00195504]
+ [ 0.60117302  0.53176931  0.46432063  0.56695992  0.54105572  0.5943304
+   0.00782014  0.01466276  0.01368524  0.0058651   0.01050831  0.01270772]]
+actNumber:0,episode:32,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:32,steps:3,selected_action:3,reward:0,state[[ 0.59824047  0.52101662  0.46725318  0.58553275  0.54301075  0.58357771
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59335288  0.51710655  0.45063539  0.56109482  0.53054741  0.58162268
+  -0.00488759 -0.00391007 -0.01661779 -0.02443793 -0.01246334 -0.00195504]
+ [ 0.60117302  0.53176931  0.46432063  0.56695992  0.54105572  0.5943304
+   0.00782014  0.01466276  0.01368524  0.0058651   0.01050831  0.01270772]
+ [ 0.61779081  0.55131965  0.47702835  0.55620723  0.55058651  0.5884653
+   0.01661779  0.01955034  0.01270772 -0.01075269  0.00953079 -0.0058651 ]]
+actNumber:0,episode:32,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:32,steps:4,selected_action:3,reward:-1,state[[ 0.59335288  0.51710655  0.45063539  0.56109482  0.53054741  0.58162268
+  -0.00488759 -0.00391007 -0.01661779 -0.02443793 -0.01246334 -0.00195504]
+ [ 0.60117302  0.53176931  0.46432063  0.56695992  0.54105572  0.5943304
+   0.00782014  0.01466276  0.01368524  0.0058651   0.01050831  0.01270772]
+ [ 0.61779081  0.55131965  0.47702835  0.55620723  0.55058651  0.5884653
+   0.01661779  0.01955034  0.01270772 -0.01075269  0.00953079 -0.0058651 ]
+ [ 0.61290323  0.54545455  0.46627566  0.52688172  0.53787879  0.57282502
+  -0.00488758 -0.0058651  -0.01075269 -0.02932551 -0.01270772 -0.01564027]]
+actNumber:0,episode:32,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:32,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:33,initialState:[[0.60801564 0.62170088 0.49071359 0.48778104 0.55205279 0.62463343
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.62170088 0.49071359 0.48778104 0.55205279 0.62463343
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.62170088 0.49071359 0.48778104 0.55205279 0.62463343
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.62170088 0.49071359 0.48778104 0.55205279 0.62463343
+  0.         0.         0.         0.         0.         0.        ]]
+episode:33,steps:0,selected_action:3,reward:0,state[[0.60801564 0.62170088 0.49071359 0.48778104 0.55205279 0.62463343
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.62170088 0.49071359 0.48778104 0.55205279 0.62463343
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.62170088 0.49071359 0.48778104 0.55205279 0.62463343
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60801564 0.62170088 0.49071359 0.48778104 0.55205279 0.62463343
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:33,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:33,steps:1,selected_action:3,reward:0,state[[ 0.60801564  0.62170088  0.49071359  0.48778104  0.55205279  0.62463343
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60801564  0.62170088  0.49071359  0.48778104  0.55205279  0.62463343
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60801564  0.62170088  0.49071359  0.48778104  0.55205279  0.62463343
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59726295  0.61681329  0.47018573  0.485826    0.54252199  0.62658846
+  -0.01075269 -0.00488759 -0.02052786 -0.00195503 -0.00953079  0.00195503]]
+actNumber:0,episode:33,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['x' '←' '←' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:33,steps:2,selected_action:3,reward:-1,state[[ 0.60801564  0.62170088  0.49071359  0.48778104  0.55205279  0.62463343
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60801564  0.62170088  0.49071359  0.48778104  0.55205279  0.62463343
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59726295  0.61681329  0.47018573  0.485826    0.54252199  0.62658846
+  -0.01075269 -0.00488759 -0.02052786 -0.00195503 -0.00953079  0.00195503]
+ [ 0.61290323  0.63049853  0.4799609   0.50146628  0.55620723  0.62365591
+   0.01564027  0.01368524  0.00977517  0.01564027  0.01368524 -0.00293255]]
+actNumber:0,episode:33,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['x' '←' '←' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:33,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:34,initialState:[[0.5884653  0.52883676 0.47605083 0.58944281 0.54569892 0.60215054
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5884653  0.52883676 0.47605083 0.58944281 0.54569892 0.60215054
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5884653  0.52883676 0.47605083 0.58944281 0.54569892 0.60215054
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5884653  0.52883676 0.47605083 0.58944281 0.54569892 0.60215054
+  0.         0.         0.         0.         0.         0.        ]]
+episode:34,steps:0,selected_action:3,reward:0,state[[0.5884653  0.52883676 0.47605083 0.58944281 0.54569892 0.60215054
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5884653  0.52883676 0.47605083 0.58944281 0.54569892 0.60215054
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5884653  0.52883676 0.47605083 0.58944281 0.54569892 0.60215054
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5884653  0.52883676 0.47605083 0.58944281 0.54569892 0.60215054
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:34,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:34,steps:1,selected_action:3,reward:0,state[[ 0.5884653   0.52883676  0.47605083  0.58944281  0.54569892  0.60215054
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5884653   0.52883676  0.47605083  0.58944281  0.54569892  0.60215054
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5884653   0.52883676  0.47605083  0.58944281  0.54569892  0.60215054
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61192571  0.5483871   0.48484848  0.58553275  0.55767351  0.60312805
+   0.02346041  0.01955034  0.00879765 -0.00391007  0.01197458  0.00097752]]
+actNumber:0,episode:34,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:34,steps:2,selected_action:3,reward:0,state[[ 0.5884653   0.52883676  0.47605083  0.58944281  0.54569892  0.60215054
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5884653   0.52883676  0.47605083  0.58944281  0.54569892  0.60215054
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61192571  0.5483871   0.48484848  0.58553275  0.55767351  0.60312805
+   0.02346041  0.01955034  0.00879765 -0.00391007  0.01197458  0.00097752]
+ [ 0.61485826  0.55131965  0.47311828  0.55620723  0.54887586  0.59042033
+   0.00293255  0.00293255 -0.0117302  -0.02932551 -0.00879765 -0.01270772]]
+actNumber:0,episode:34,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:34,steps:3,selected_action:3,reward:0,state[[ 0.5884653   0.52883676  0.47605083  0.58944281  0.54569892  0.60215054
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61192571  0.5483871   0.48484848  0.58553275  0.55767351  0.60312805
+   0.02346041  0.01955034  0.00879765 -0.00391007  0.01197458  0.00097752]
+ [ 0.61485826  0.55131965  0.47311828  0.55620723  0.54887586  0.59042033
+   0.00293255  0.00293255 -0.0117302  -0.02932551 -0.00879765 -0.01270772]
+ [ 0.60703812  0.5542522   0.47605083  0.54936461  0.54667644  0.59726295
+  -0.00782014  0.00293255  0.00293255 -0.00684262 -0.00219941  0.00684262]]
+actNumber:0,episode:34,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:34,steps:4,selected_action:4,reward:0,state[[ 0.61192571  0.5483871   0.48484848  0.58553275  0.55767351  0.60312805
+   0.02346041  0.01955034  0.00879765 -0.00391007  0.01197458  0.00097752]
+ [ 0.61485826  0.55131965  0.47311828  0.55620723  0.54887586  0.59042033
+   0.00293255  0.00293255 -0.0117302  -0.02932551 -0.00879765 -0.01270772]
+ [ 0.60703812  0.5542522   0.47605083  0.54936461  0.54667644  0.59726295
+  -0.00782014  0.00293255  0.00293255 -0.00684262 -0.00219941  0.00684262]
+ [ 0.62170088  0.56891496  0.49364614  0.55327468  0.55938416  0.59921799
+   0.01466276  0.01466276  0.01759531  0.00391007  0.01270772  0.00195503]]
+actNumber:0,episode:34,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:34,steps:5,selected_action:3,reward:-1,state[[ 0.61485826  0.55131965  0.47311828  0.55620723  0.54887586  0.59042033
+   0.00293255  0.00293255 -0.0117302  -0.02932551 -0.00879765 -0.01270772]
+ [ 0.60703812  0.5542522   0.47605083  0.54936461  0.54667644  0.59726295
+  -0.00782014  0.00293255  0.00293255 -0.00684262 -0.00219941  0.00684262]
+ [ 0.62170088  0.56891496  0.49364614  0.55327468  0.55938416  0.59921799
+   0.01466276  0.01466276  0.01759531  0.00391007  0.01270772  0.00195503]
+ [ 0.62170088  0.56891496  0.49364614  0.55327468  0.55938416  0.59921799
+   0.          0.          0.          0.          0.          0.        ]]
+actNumber:0,episode:34,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:34,steps:6,total_reward:-1
+---------finish---------
+---------start---------
+episode:35,initialState:[[0.60703812 0.52785924 0.48875855 0.5601173  0.5459433  0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60703812 0.52785924 0.48875855 0.5601173  0.5459433  0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60703812 0.52785924 0.48875855 0.5601173  0.5459433  0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60703812 0.52785924 0.48875855 0.5601173  0.5459433  0.59042033
+  0.         0.         0.         0.         0.         0.        ]]
+episode:35,steps:0,selected_action:3,reward:-1,state[[0.60703812 0.52785924 0.48875855 0.5601173  0.5459433  0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60703812 0.52785924 0.48875855 0.5601173  0.5459433  0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60703812 0.52785924 0.48875855 0.5601173  0.5459433  0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60703812 0.52785924 0.48875855 0.5601173  0.5459433  0.59042033
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:35,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:35,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:36,initialState:[[0.57575758 0.56695992 0.53763441 0.57966764 0.56500489 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.56695992 0.53763441 0.57966764 0.56500489 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.56695992 0.53763441 0.57966764 0.56500489 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.56695992 0.53763441 0.57966764 0.56500489 0.61876833
+  0.         0.         0.         0.         0.         0.        ]]
+episode:36,steps:0,selected_action:3,reward:1,state[[0.57575758 0.56695992 0.53763441 0.57966764 0.56500489 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.56695992 0.53763441 0.57966764 0.56500489 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.56695992 0.53763441 0.57966764 0.56500489 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.56695992 0.53763441 0.57966764 0.56500489 0.61876833
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:36,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:36,steps:1,total_reward:1
+---------finish---------
+---------start---------
+episode:37,initialState:[[0.61974585 0.58064516 0.47605083 0.52785924 0.55107527 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61974585 0.58064516 0.47605083 0.52785924 0.55107527 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61974585 0.58064516 0.47605083 0.52785924 0.55107527 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61974585 0.58064516 0.47605083 0.52785924 0.55107527 0.59139785
+  0.         0.         0.         0.         0.         0.        ]]
+episode:37,steps:0,selected_action:3,reward:-1,state[[0.61974585 0.58064516 0.47605083 0.52785924 0.55107527 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61974585 0.58064516 0.47605083 0.52785924 0.55107527 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61974585 0.58064516 0.47605083 0.52785924 0.55107527 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61974585 0.58064516 0.47605083 0.52785924 0.55107527 0.59139785
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:37,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:37,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:38,initialState:[[0.55327468 0.52199414 0.51515152 0.5943304  0.54618768 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55327468 0.52199414 0.51515152 0.5943304  0.54618768 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55327468 0.52199414 0.51515152 0.5943304  0.54618768 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55327468 0.52199414 0.51515152 0.5943304  0.54618768 0.60801564
+  0.         0.         0.         0.         0.         0.        ]]
+episode:38,steps:0,selected_action:3,reward:0,state[[0.55327468 0.52199414 0.51515152 0.5943304  0.54618768 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55327468 0.52199414 0.51515152 0.5943304  0.54618768 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55327468 0.52199414 0.51515152 0.5943304  0.54618768 0.60801564
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55327468 0.52199414 0.51515152 0.5943304  0.54618768 0.60801564
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:38,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:38,steps:1,selected_action:3,reward:0,state[[ 0.55327468  0.52199414  0.51515152  0.5943304   0.54618768  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55327468  0.52199414  0.51515152  0.5943304   0.54618768  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55327468  0.52199414  0.51515152  0.5943304   0.54618768  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56989247  0.53567937  0.49266862  0.57282502  0.54276637  0.60508309
+   0.01661779  0.01368524 -0.02248289 -0.02150538 -0.00342131 -0.00293255]]
+actNumber:0,episode:38,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:38,steps:2,selected_action:4,reward:0,state[[ 0.55327468  0.52199414  0.51515152  0.5943304   0.54618768  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55327468  0.52199414  0.51515152  0.5943304   0.54618768  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56989247  0.53567937  0.49266862  0.57282502  0.54276637  0.60508309
+   0.01661779  0.01368524 -0.02248289 -0.02150538 -0.00342131 -0.00293255]
+ [ 0.59042033  0.55620723  0.48289345  0.55913978  0.5471652   0.6001955
+   0.02052786  0.02052786 -0.00977517 -0.01368524  0.00439883 -0.00488759]]
+actNumber:0,episode:38,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:38,steps:3,selected_action:3,reward:0,state[[ 0.55327468  0.52199414  0.51515152  0.5943304   0.54618768  0.60801564
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56989247  0.53567937  0.49266862  0.57282502  0.54276637  0.60508309
+   0.01661779  0.01368524 -0.02248289 -0.02150538 -0.00342131 -0.00293255]
+ [ 0.59042033  0.55620723  0.48289345  0.55913978  0.5471652   0.6001955
+   0.02052786  0.02052786 -0.00977517 -0.01368524  0.00439883 -0.00488759]
+ [ 0.59042033  0.55620723  0.48289345  0.55913978  0.5471652   0.6001955
+   0.          0.          0.          0.          0.          0.        ]]
+actNumber:0,episode:38,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:38,steps:4,selected_action:3,reward:0,state[[ 0.56989247  0.53567937  0.49266862  0.57282502  0.54276637  0.60508309
+   0.01661779  0.01368524 -0.02248289 -0.02150538 -0.00342131 -0.00293255]
+ [ 0.59042033  0.55620723  0.48289345  0.55913978  0.5471652   0.6001955
+   0.02052786  0.02052786 -0.00977517 -0.01368524  0.00439883 -0.00488759]
+ [ 0.59042033  0.55620723  0.48289345  0.55913978  0.5471652   0.6001955
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60899316  0.57966764  0.47605083  0.55327468  0.55449658  0.60508309
+   0.01857283  0.02346041 -0.00684262 -0.0058651   0.00733138  0.00488759]]
+actNumber:0,episode:38,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:38,steps:5,selected_action:3,reward:0,state[[ 0.59042033  0.55620723  0.48289345  0.55913978  0.5471652   0.6001955
+   0.02052786  0.02052786 -0.00977517 -0.01368524  0.00439883 -0.00488759]
+ [ 0.59042033  0.55620723  0.48289345  0.55913978  0.5471652   0.6001955
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60899316  0.57966764  0.47605083  0.55327468  0.55449658  0.60508309
+   0.01857283  0.02346041 -0.00684262 -0.0058651   0.00733138  0.00488759]
+ [ 0.61388074  0.59042033  0.47116325  0.54447703  0.55498534  0.61192571
+   0.00488759  0.01075269 -0.00488759 -0.00879765  0.00048876  0.00684262]]
+actNumber:0,episode:38,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:38,steps:6,selected_action:3,reward:0,state[[ 0.59042033  0.55620723  0.48289345  0.55913978  0.5471652   0.6001955
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60899316  0.57966764  0.47605083  0.55327468  0.55449658  0.60508309
+   0.01857283  0.02346041 -0.00684262 -0.0058651   0.00733138  0.00488759]
+ [ 0.61388074  0.59042033  0.47116325  0.54447703  0.55498534  0.61192571
+   0.00488759  0.01075269 -0.00488759 -0.00879765  0.00048876  0.00684262]
+ [ 0.61094819  0.59139785  0.46529814  0.51906158  0.54667644  0.60899316
+  -0.00293255  0.00097752 -0.0058651  -0.02541544 -0.00830889 -0.00293255]]
+actNumber:0,episode:38,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:38,steps:7,selected_action:3,reward:-1,state[[ 0.60899316  0.57966764  0.47605083  0.55327468  0.55449658  0.60508309
+   0.01857283  0.02346041 -0.00684262 -0.0058651   0.00733138  0.00488759]
+ [ 0.61388074  0.59042033  0.47116325  0.54447703  0.55498534  0.61192571
+   0.00488759  0.01075269 -0.00488759 -0.00879765  0.00048876  0.00684262]
+ [ 0.61094819  0.59139785  0.46529814  0.51906158  0.54667644  0.60899316
+  -0.00293255  0.00097752 -0.0058651  -0.02541544 -0.00830889 -0.00293255]
+ [ 0.60606061  0.58748778  0.46138807  0.49657869  0.53787879  0.6001955
+  -0.00488759 -0.00391007 -0.00391007 -0.02248289 -0.00879765 -0.00879765]]
+actNumber:0,episode:38,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:38,steps:8,total_reward:-1
+---------finish---------
+---------start---------
+episode:39,initialState:[[0.61779081 0.61974585 0.48484848 0.50635386 0.55718475 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61779081 0.61974585 0.48484848 0.50635386 0.55718475 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61779081 0.61974585 0.48484848 0.50635386 0.55718475 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61779081 0.61974585 0.48484848 0.50635386 0.55718475 0.62561095
+  0.         0.         0.         0.         0.         0.        ]]
+episode:39,steps:0,selected_action:3,reward:0,state[[0.61779081 0.61974585 0.48484848 0.50635386 0.55718475 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61779081 0.61974585 0.48484848 0.50635386 0.55718475 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61779081 0.61974585 0.48484848 0.50635386 0.55718475 0.62561095
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61779081 0.61974585 0.48484848 0.50635386 0.55718475 0.62561095
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:39,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:39,steps:1,selected_action:3,reward:0,state[[ 0.61779081  0.61974585  0.48484848  0.50635386  0.55718475  0.62561095
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61779081  0.61974585  0.48484848  0.50635386  0.55718475  0.62561095
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61779081  0.61974585  0.48484848  0.50635386  0.55718475  0.62561095
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60508309  0.61388074  0.47018573  0.48875855  0.54447703  0.62952102
+  -0.01270772 -0.0058651  -0.01466276 -0.01759531 -0.01270772  0.00391007]]
+actNumber:0,episode:39,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:39,steps:2,selected_action:3,reward:-1,state[[ 0.61779081  0.61974585  0.48484848  0.50635386  0.55718475  0.62561095
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61779081  0.61974585  0.48484848  0.50635386  0.55718475  0.62561095
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60508309  0.61388074  0.47018573  0.48875855  0.54447703  0.62952102
+  -0.01270772 -0.0058651  -0.01466276 -0.01759531 -0.01270772  0.00391007]
+ [ 0.62463343  0.62658846  0.47800586  0.49071359  0.55498534  0.60997067
+   0.01955034  0.01270772  0.00782014  0.00195503  0.01050831 -0.01955034]]
+actNumber:0,episode:39,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:39,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:40,initialState:[[0.5542522  0.59628543 0.60410557 0.51221896 0.56671554 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.59628543 0.60410557 0.51221896 0.56671554 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.59628543 0.60410557 0.51221896 0.56671554 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.59628543 0.60410557 0.51221896 0.56671554 0.59824047
+  0.         0.         0.         0.         0.         0.        ]]
+episode:40,steps:0,selected_action:3,reward:0,state[[0.5542522  0.59628543 0.60410557 0.51221896 0.56671554 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.59628543 0.60410557 0.51221896 0.56671554 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.59628543 0.60410557 0.51221896 0.56671554 0.59824047
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5542522  0.59628543 0.60410557 0.51221896 0.56671554 0.59824047
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:40,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']]
+episode:40,steps:1,selected_action:3,reward:0,state[[ 0.5542522   0.59628543  0.60410557  0.51221896  0.56671554  0.59824047
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5542522   0.59628543  0.60410557  0.51221896  0.56671554  0.59824047
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5542522   0.59628543  0.60410557  0.51221896  0.56671554  0.59824047
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55034213  0.60508309  0.61583578  0.52492669  0.57404692  0.61681329
+  -0.00391007  0.00879765  0.0117302   0.01270772  0.00733138  0.01857282]]
+actNumber:0,episode:40,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']]
+episode:40,steps:2,selected_action:3,reward:-1,state[[ 0.5542522   0.59628543  0.60410557  0.51221896  0.56671554  0.59824047
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5542522   0.59628543  0.60410557  0.51221896  0.56671554  0.59824047
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55034213  0.60508309  0.61583578  0.52492669  0.57404692  0.61681329
+  -0.00391007  0.00879765  0.0117302   0.01270772  0.00733138  0.01857282]
+ [ 0.55718475  0.60997067  0.60410557  0.51515152  0.57160313  0.60117302
+   0.00684262  0.00488759 -0.0117302  -0.00977517 -0.00244379 -0.01564027]]
+actNumber:0,episode:40,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']]
+episode:40,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:41,initialState:[[0.61876833 0.59530792 0.48680352 0.55620723 0.56427175 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.59530792 0.48680352 0.55620723 0.56427175 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.59530792 0.48680352 0.55620723 0.56427175 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.59530792 0.48680352 0.55620723 0.56427175 0.63734115
+  0.         0.         0.         0.         0.         0.        ]]
+episode:41,steps:0,selected_action:3,reward:0,state[[0.61876833 0.59530792 0.48680352 0.55620723 0.56427175 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.59530792 0.48680352 0.55620723 0.56427175 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.59530792 0.48680352 0.55620723 0.56427175 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.59530792 0.48680352 0.55620723 0.56427175 0.63734115
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:41,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:41,steps:1,selected_action:3,reward:0,state[[ 0.61876833  0.59530792  0.48680352  0.55620723  0.56427175  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61876833  0.59530792  0.48680352  0.55620723  0.56427175  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61876833  0.59530792  0.48680352  0.55620723  0.56427175  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.63049853  0.60508309  0.48387097  0.52101662  0.5601173   0.61388074
+   0.01173021  0.00977517 -0.00293255 -0.03519062 -0.00415445 -0.02346041]]
+actNumber:0,episode:41,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:41,steps:2,selected_action:3,reward:-1,state[[ 0.61876833  0.59530792  0.48680352  0.55620723  0.56427175  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61876833  0.59530792  0.48680352  0.55620723  0.56427175  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.63049853  0.60508309  0.48387097  0.52101662  0.5601173   0.61388074
+   0.01173021  0.00977517 -0.00293255 -0.03519062 -0.00415445 -0.02346041]
+ [ 0.62072336  0.60117302  0.48973607  0.51221896  0.55596285  0.61876833
+  -0.00977517 -0.00391007  0.0058651  -0.00879765 -0.00415445  0.00488759]]
+actNumber:0,episode:41,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:41,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:42,initialState:[[0.60606061 0.61388074 0.44965787 0.46334311 0.53323558 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60606061 0.61388074 0.44965787 0.46334311 0.53323558 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60606061 0.61388074 0.44965787 0.46334311 0.53323558 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60606061 0.61388074 0.44965787 0.46334311 0.53323558 0.5943304
+  0.         0.         0.         0.         0.         0.        ]]
+episode:42,steps:0,selected_action:3,reward:-1,state[[0.60606061 0.61388074 0.44965787 0.46334311 0.53323558 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60606061 0.61388074 0.44965787 0.46334311 0.53323558 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60606061 0.61388074 0.44965787 0.46334311 0.53323558 0.5943304
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60606061 0.61388074 0.44965787 0.46334311 0.53323558 0.5943304
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:42,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:42,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:43,initialState:[[0.59042033 0.6001955  0.4740958  0.49462366 0.53983382 0.61388074
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.6001955  0.4740958  0.49462366 0.53983382 0.61388074
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.6001955  0.4740958  0.49462366 0.53983382 0.61388074
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.6001955  0.4740958  0.49462366 0.53983382 0.61388074
+  0.         0.         0.         0.         0.         0.        ]]
+episode:43,steps:0,selected_action:3,reward:0,state[[0.59042033 0.6001955  0.4740958  0.49462366 0.53983382 0.61388074
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.6001955  0.4740958  0.49462366 0.53983382 0.61388074
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.6001955  0.4740958  0.49462366 0.53983382 0.61388074
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.6001955  0.4740958  0.49462366 0.53983382 0.61388074
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:43,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:43,steps:1,selected_action:3,reward:0,state[[ 0.59042033  0.6001955   0.4740958   0.49462366  0.53983382  0.61388074
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59042033  0.6001955   0.4740958   0.49462366  0.53983382  0.61388074
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59042033  0.6001955   0.4740958   0.49462366  0.53983382  0.61388074
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59921799  0.60703812  0.45259042  0.46725318  0.53152493  0.60215054
+   0.00879765  0.00684262 -0.02150538 -0.02737048 -0.00830889 -0.0117302 ]]
+actNumber:0,episode:43,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:43,steps:2,selected_action:3,reward:-1,state[[ 0.59042033  0.6001955   0.4740958   0.49462366  0.53983382  0.61388074
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59042033  0.6001955   0.4740958   0.49462366  0.53983382  0.61388074
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59921799  0.60703812  0.45259042  0.46725318  0.53152493  0.60215054
+   0.00879765  0.00684262 -0.02150538 -0.02737048 -0.00830889 -0.0117302 ]
+ [ 0.60801564  0.61681329  0.45259042  0.46529814  0.53567937  0.59530792
+   0.00879765  0.00977517  0.         -0.00195503  0.00415445 -0.00684262]]
+actNumber:0,episode:43,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:43,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:44,initialState:[[0.5601173  0.60312805 0.50928641 0.46334311 0.53396872 0.61192571
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.60312805 0.50928641 0.46334311 0.53396872 0.61192571
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.60312805 0.50928641 0.46334311 0.53396872 0.61192571
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.60312805 0.50928641 0.46334311 0.53396872 0.61192571
+  0.         0.         0.         0.         0.         0.        ]]
+episode:44,steps:0,selected_action:3,reward:0,state[[0.5601173  0.60312805 0.50928641 0.46334311 0.53396872 0.61192571
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.60312805 0.50928641 0.46334311 0.53396872 0.61192571
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.60312805 0.50928641 0.46334311 0.53396872 0.61192571
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.60312805 0.50928641 0.46334311 0.53396872 0.61192571
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:44,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' 'x' '←' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:44,steps:1,selected_action:3,reward:0,state[[ 0.5601173   0.60312805  0.50928641  0.46334311  0.53396872  0.61192571
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5601173   0.60312805  0.50928641  0.46334311  0.53396872  0.61192571
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5601173   0.60312805  0.50928641  0.46334311  0.53396872  0.61192571
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57380254  0.60997067  0.47898338  0.45747801  0.53005865  0.59726295
+   0.01368524  0.00684262 -0.03030303 -0.0058651  -0.00391007 -0.01466276]]
+actNumber:0,episode:44,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['x' '←' '←' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:44,steps:2,selected_action:0,reward:0,state[[ 0.5601173   0.60312805  0.50928641  0.46334311  0.53396872  0.61192571
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5601173   0.60312805  0.50928641  0.46334311  0.53396872  0.61192571
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57380254  0.60997067  0.47898338  0.45747801  0.53005865  0.59726295
+   0.01368524  0.00684262 -0.03030303 -0.0058651  -0.00391007 -0.01466276]
+ [ 0.58553275  0.61974585  0.47116325  0.46529814  0.535435    0.59042033
+   0.0117302   0.00977517 -0.00782014  0.00782014  0.00537634 -0.00684262]]
+actNumber:0,episode:44,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['↓' '←' '←' 'o' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:44,steps:3,selected_action:3,reward:-1,state[[ 0.5601173   0.60312805  0.50928641  0.46334311  0.53396872  0.61192571
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57380254  0.60997067  0.47898338  0.45747801  0.53005865  0.59726295
+   0.01368524  0.00684262 -0.03030303 -0.0058651  -0.00391007 -0.01466276]
+ [ 0.58553275  0.61974585  0.47116325  0.46529814  0.535435    0.59042033
+   0.0117302   0.00977517 -0.00782014  0.00782014  0.00537634 -0.00684262]
+ [ 0.56793744  0.61583578  0.49071359  0.46236559  0.5342131   0.58748778
+  -0.01759531 -0.00391007  0.01955034 -0.00293255 -0.0012219  -0.00293255]]
+actNumber:0,episode:44,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['↓' '←' '←' 'o' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:44,steps:4,total_reward:-1
+---------finish---------
+---------start---------
+episode:45,initialState:[[0.52785924 0.6001955  0.56304985 0.46823069 0.53983382 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52785924 0.6001955  0.56304985 0.46823069 0.53983382 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52785924 0.6001955  0.56304985 0.46823069 0.53983382 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52785924 0.6001955  0.56304985 0.46823069 0.53983382 0.59042033
+  0.         0.         0.         0.         0.         0.        ]]
+episode:45,steps:0,selected_action:3,reward:0,state[[0.52785924 0.6001955  0.56304985 0.46823069 0.53983382 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52785924 0.6001955  0.56304985 0.46823069 0.53983382 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52785924 0.6001955  0.56304985 0.46823069 0.53983382 0.59042033
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52785924 0.6001955  0.56304985 0.46823069 0.53983382 0.59042033
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:45,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:45,steps:1,selected_action:3,reward:0,state[[ 0.52785924  0.6001955   0.56304985  0.46823069  0.53983382  0.59042033
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52785924  0.6001955   0.56304985  0.46823069  0.53983382  0.59042033
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52785924  0.6001955   0.56304985  0.46823069  0.53983382  0.59042033
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54154448  0.61485826  0.56207234  0.47702835  0.54887586  0.6001955
+   0.01368524  0.01466276 -0.00097752  0.00879765  0.00904203  0.00977517]]
+actNumber:0,episode:45,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:45,steps:2,selected_action:3,reward:0,state[[ 0.52785924  0.6001955   0.56304985  0.46823069  0.53983382  0.59042033
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52785924  0.6001955   0.56304985  0.46823069  0.53983382  0.59042033
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54154448  0.61485826  0.56207234  0.47702835  0.54887586  0.6001955
+   0.01368524  0.01466276 -0.00097752  0.00879765  0.00904203  0.00977517]
+ [ 0.54154448  0.61388074  0.54056696  0.47800586  0.54349951  0.60215054
+   0.         -0.00097752 -0.02150538  0.00097752 -0.00537634  0.00195503]]
+actNumber:0,episode:45,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:45,steps:3,selected_action:3,reward:-1,state[[ 0.52785924  0.6001955   0.56304985  0.46823069  0.53983382  0.59042033
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54154448  0.61485826  0.56207234  0.47702835  0.54887586  0.6001955
+   0.01368524  0.01466276 -0.00097752  0.00879765  0.00904203  0.00977517]
+ [ 0.54154448  0.61388074  0.54056696  0.47800586  0.54349951  0.60215054
+   0.         -0.00097752 -0.02150538  0.00097752 -0.00537634  0.00195503]
+ [ 0.53861193  0.60801564  0.51710655  0.46725318  0.53274682  0.58944281
+  -0.00293255 -0.0058651  -0.02346041 -0.01075269 -0.01075269 -0.01270772]]
+actNumber:0,episode:45,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:45,steps:4,total_reward:-1
+---------finish---------
+---------start---------
+episode:46,initialState:[[0.54252199 0.49266862 0.47214076 0.59237537 0.52492669 0.50244379
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54252199 0.49266862 0.47214076 0.59237537 0.52492669 0.50244379
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54252199 0.49266862 0.47214076 0.59237537 0.52492669 0.50244379
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54252199 0.49266862 0.47214076 0.59237537 0.52492669 0.50244379
+  0.         0.         0.         0.         0.         0.        ]]
+episode:46,steps:0,selected_action:3,reward:0,state[[0.54252199 0.49266862 0.47214076 0.59237537 0.52492669 0.50244379
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54252199 0.49266862 0.47214076 0.59237537 0.52492669 0.50244379
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54252199 0.49266862 0.47214076 0.59237537 0.52492669 0.50244379
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54252199 0.49266862 0.47214076 0.59237537 0.52492669 0.50244379
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:46,step:0
+[['#' '#' '#' '#' '#' '#' 'x' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:46,steps:1,selected_action:3,reward:0,state[[ 0.54252199  0.49266862  0.47214076  0.59237537  0.52492669  0.50244379
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54252199  0.49266862  0.47214076  0.59237537  0.52492669  0.50244379
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54252199  0.49266862  0.47214076  0.59237537  0.52492669  0.50244379
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5483871   0.49951124  0.46041056  0.57478006  0.52077224  0.49755621
+   0.0058651   0.00684262 -0.0117302  -0.01759531 -0.00415445 -0.00488759]]
+actNumber:0,episode:46,step:1
+[['#' '#' '#' '#' '#' 'x' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:46,steps:2,selected_action:3,reward:0,state[[ 0.54252199  0.49266862  0.47214076  0.59237537  0.52492669  0.50244379
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54252199  0.49266862  0.47214076  0.59237537  0.52492669  0.50244379
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5483871   0.49951124  0.46041056  0.57478006  0.52077224  0.49755621
+   0.0058651   0.00684262 -0.0117302  -0.01759531 -0.00415445 -0.00488759]
+ [ 0.5483871   0.50146628  0.46823069  0.58748778  0.52639296  0.51808407
+   0.          0.00195504  0.00782014  0.01270772  0.00562072  0.02052786]]
+actNumber:0,episode:46,step:2
+[['#' '#' '#' '#' 'x' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:46,steps:3,selected_action:3,reward:0,state[[ 0.54252199  0.49266862  0.47214076  0.59237537  0.52492669  0.50244379
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5483871   0.49951124  0.46041056  0.57478006  0.52077224  0.49755621
+   0.0058651   0.00684262 -0.0117302  -0.01759531 -0.00415445 -0.00488759]
+ [ 0.5483871   0.50146628  0.46823069  0.58748778  0.52639296  0.51808407
+   0.          0.00195504  0.00782014  0.01270772  0.00562072  0.02052786]
+ [ 0.57184751  0.51124145  0.4799609   0.58748778  0.53763441  0.52492669
+   0.02346041  0.00977517  0.0117302   0.          0.01124145  0.00684262]]
+actNumber:0,episode:46,step:3
+[['#' '#' '#' 'x' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:46,steps:4,selected_action:3,reward:0,state[[ 0.5483871   0.49951124  0.46041056  0.57478006  0.52077224  0.49755621
+   0.0058651   0.00684262 -0.0117302  -0.01759531 -0.00415445 -0.00488759]
+ [ 0.5483871   0.50146628  0.46823069  0.58748778  0.52639296  0.51808407
+   0.          0.00195504  0.00782014  0.01270772  0.00562072  0.02052786]
+ [ 0.57184751  0.51124145  0.4799609   0.58748778  0.53763441  0.52492669
+   0.02346041  0.00977517  0.0117302   0.          0.01124145  0.00684262]
+ [ 0.56402737  0.49657869  0.46725318  0.57575758  0.5259042   0.53567937
+  -0.00782014 -0.01466276 -0.01270772 -0.0117302  -0.01173021  0.01075269]]
+actNumber:0,episode:46,step:4
+[['#' '#' 'x' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:46,steps:5,selected_action:3,reward:0,state[[ 0.5483871   0.50146628  0.46823069  0.58748778  0.52639296  0.51808407
+   0.          0.00195504  0.00782014  0.01270772  0.00562072  0.02052786]
+ [ 0.57184751  0.51124145  0.4799609   0.58748778  0.53763441  0.52492669
+   0.02346041  0.00977517  0.0117302   0.          0.01124145  0.00684262]
+ [ 0.56402737  0.49657869  0.46725318  0.57575758  0.5259042   0.53567937
+  -0.00782014 -0.01466276 -0.01270772 -0.0117302  -0.01173021  0.01075269]
+ [ 0.58455523  0.50635386  0.48973607  0.59042033  0.54276637  0.55522972
+   0.02052786  0.00977517  0.02248289  0.01466276  0.01686217  0.01955034]]
+actNumber:0,episode:46,step:5
+[['#' 'x' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:46,steps:6,selected_action:3,reward:0,state[[ 0.57184751  0.51124145  0.4799609   0.58748778  0.53763441  0.52492669
+   0.02346041  0.00977517  0.0117302   0.          0.01124145  0.00684262]
+ [ 0.56402737  0.49657869  0.46725318  0.57575758  0.5259042   0.53567937
+  -0.00782014 -0.01466276 -0.01270772 -0.0117302  -0.01173021  0.01075269]
+ [ 0.58455523  0.50635386  0.48973607  0.59042033  0.54276637  0.55522972
+   0.02052786  0.00977517  0.02248289  0.01466276  0.01686217  0.01955034]
+ [ 0.5884653   0.49951124  0.47800586  0.56500489  0.53274682  0.54740958
+   0.00391007 -0.00684262 -0.01173021 -0.02541544 -0.01001955 -0.00782014]]
+actNumber:0,episode:46,step:6
+[['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:46,steps:7,selected_action:4,reward:0,state[[ 0.56402737  0.49657869  0.46725318  0.57575758  0.5259042   0.53567937
+  -0.00782014 -0.01466276 -0.01270772 -0.0117302  -0.01173021  0.01075269]
+ [ 0.58455523  0.50635386  0.48973607  0.59042033  0.54276637  0.55522972
+   0.02052786  0.00977517  0.02248289  0.01466276  0.01686217  0.01955034]
+ [ 0.5884653   0.49951124  0.47800586  0.56500489  0.53274682  0.54740958
+   0.00391007 -0.00684262 -0.01173021 -0.02541544 -0.01001955 -0.00782014]
+ [ 0.58748778  0.50048876  0.49071359  0.57869013  0.53934506  0.5659824
+  -0.00097752  0.00097752  0.01270772  0.01368524  0.00659824  0.01857283]]
+actNumber:0,episode:46,step:7
+[['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:46,steps:8,selected_action:3,reward:-1,state[[ 0.58455523  0.50635386  0.48973607  0.59042033  0.54276637  0.55522972
+   0.02052786  0.00977517  0.02248289  0.01466276  0.01686217  0.01955034]
+ [ 0.5884653   0.49951124  0.47800586  0.56500489  0.53274682  0.54740958
+   0.00391007 -0.00684262 -0.01173021 -0.02541544 -0.01001955 -0.00782014]
+ [ 0.58748778  0.50048876  0.49071359  0.57869013  0.53934506  0.5659824
+  -0.00097752  0.00097752  0.01270772  0.01368524  0.00659824  0.01857283]
+ [ 0.58748778  0.50048876  0.49071359  0.57869013  0.53934506  0.5659824
+   0.          0.          0.          0.          0.          0.        ]]
+actNumber:0,episode:46,step:8
+[['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:46,steps:9,total_reward:-1
+---------finish---------
+---------start---------
+episode:47,initialState:[[0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]]
+episode:47,steps:0,selected_action:3,reward:0,state[[0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:47,step:0
+[['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:47,steps:1,selected_action:3,reward:0,state[[0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55229717 0.49951124 0.45747801 0.57380254 0.52077224 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56402737 0.50635386 0.47702835 0.59530792 0.53567937 0.52981427
+  0.0117302  0.00684262 0.01955034 0.02150538 0.01490713 0.02541544]]
+actNumber:0,episode:47,step:1
+[['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:47,steps:2,selected_action:3,reward:0,state[[ 0.55229717  0.49951124  0.45747801  0.57380254  0.52077224  0.50439883
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55229717  0.49951124  0.45747801  0.57380254  0.52077224  0.50439883
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56402737  0.50635386  0.47702835  0.59530792  0.53567937  0.52981427
+   0.0117302   0.00684262  0.01955034  0.02150538  0.01490713  0.02541544]
+ [ 0.57478006  0.50244379  0.46920821  0.57380254  0.53005865  0.52492669
+   0.01075269 -0.00391007 -0.00782014 -0.02150538 -0.00562072 -0.00488759]]
+actNumber:0,episode:47,step:2
+[['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:47,steps:3,selected_action:3,reward:0,state[[ 0.55229717  0.49951124  0.45747801  0.57380254  0.52077224  0.50439883
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56402737  0.50635386  0.47702835  0.59530792  0.53567937  0.52981427
+   0.0117302   0.00684262  0.01955034  0.02150538  0.01490713  0.02541544]
+ [ 0.57478006  0.50244379  0.46920821  0.57380254  0.53005865  0.52492669
+   0.01075269 -0.00391007 -0.00782014 -0.02150538 -0.00562072 -0.00488759]
+ [ 0.57478006  0.49853372  0.48093842  0.58651026  0.53519062  0.55034213
+   0.         -0.00391007  0.0117302   0.01270772  0.00513196  0.02541544]]
+actNumber:0,episode:47,step:3
+[['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:47,steps:4,selected_action:3,reward:0,state[[ 0.56402737  0.50635386  0.47702835  0.59530792  0.53567937  0.52981427
+   0.0117302   0.00684262  0.01955034  0.02150538  0.01490713  0.02541544]
+ [ 0.57478006  0.50244379  0.46920821  0.57380254  0.53005865  0.52492669
+   0.01075269 -0.00391007 -0.00782014 -0.02150538 -0.00562072 -0.00488759]
+ [ 0.57478006  0.49853372  0.48093842  0.58651026  0.53519062  0.55034213
+   0.         -0.00391007  0.0117302   0.01270772  0.00513196  0.02541544]
+ [ 0.5943304   0.50439883  0.485826    0.57478006  0.53983382  0.54740958
+   0.01955034  0.0058651   0.00488759 -0.0117302   0.00464321 -0.00293255]]
+actNumber:0,episode:47,step:4
+[['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:47,steps:5,selected_action:3,reward:-1,state[[ 0.57478006  0.50244379  0.46920821  0.57380254  0.53005865  0.52492669
+   0.01075269 -0.00391007 -0.00782014 -0.02150538 -0.00562072 -0.00488759]
+ [ 0.57478006  0.49853372  0.48093842  0.58651026  0.53519062  0.55034213
+   0.         -0.00391007  0.0117302   0.01270772  0.00513196  0.02541544]
+ [ 0.5943304   0.50439883  0.485826    0.57478006  0.53983382  0.54740958
+   0.01955034  0.0058651   0.00488759 -0.0117302   0.00464321 -0.00293255]
+ [ 0.58162268  0.49364614  0.48093842  0.57086999  0.53176931  0.55620723
+  -0.01270772 -0.01075269 -0.00488759 -0.00391007 -0.00806452  0.00879765]]
+actNumber:0,episode:47,step:5
+[['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:47,steps:6,total_reward:-1
+---------finish---------
+---------start---------
+episode:48,initialState:[[0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]]
+episode:48,steps:0,selected_action:4,reward:0,state[[0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:48,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' 'x' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:48,steps:1,selected_action:3,reward:0,state[[0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57771261 0.62365591 0.55131965 0.49755621 0.56256109 0.63734115
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:48,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' 'x' '←' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:48,steps:2,selected_action:3,reward:0,state[[ 0.57771261  0.62365591  0.55131965  0.49755621  0.56256109  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57771261  0.62365591  0.55131965  0.49755621  0.56256109  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57771261  0.62365591  0.55131965  0.49755621  0.56256109  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57086999  0.61876833  0.52394917  0.48778104  0.55034213  0.63343109
+  -0.00684262 -0.00488759 -0.02737048 -0.00977517 -0.01221896 -0.00391007]]
+actNumber:0,episode:48,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' 'x' '←' '←' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:48,steps:3,selected_action:3,reward:0,state[[ 0.57771261  0.62365591  0.55131965  0.49755621  0.56256109  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57771261  0.62365591  0.55131965  0.49755621  0.56256109  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57086999  0.61876833  0.52394917  0.48778104  0.55034213  0.63343109
+  -0.00684262 -0.00488759 -0.02737048 -0.00977517 -0.01221896 -0.00391007]
+ [ 0.58651026  0.63245357  0.51124145  0.49657869  0.55669599  0.62756598
+   0.01564027  0.01368524 -0.01270772  0.00879765  0.00635386 -0.0058651 ]]
+actNumber:0,episode:48,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['x' '←' '←' '←' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:48,steps:4,selected_action:3,reward:-1,state[[ 0.57771261  0.62365591  0.55131965  0.49755621  0.56256109  0.63734115
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57086999  0.61876833  0.52394917  0.48778104  0.55034213  0.63343109
+  -0.00684262 -0.00488759 -0.02737048 -0.00977517 -0.01221896 -0.00391007]
+ [ 0.58651026  0.63245357  0.51124145  0.49657869  0.55669599  0.62756598
+   0.01564027  0.01368524 -0.01270772  0.00879765  0.00635386 -0.0058651 ]
+ [ 0.59237537  0.63343109  0.48289345  0.49266862  0.55034213  0.60801564
+   0.0058651   0.00097752 -0.028348   -0.00391007 -0.00635386 -0.01955034]]
+actNumber:0,episode:48,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['x' '←' '←' '←' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:48,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:49,initialState:[[0.57575758 0.59628543 0.55522972 0.55131965 0.56964809 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.59628543 0.55522972 0.55131965 0.56964809 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.59628543 0.55522972 0.55131965 0.56964809 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.59628543 0.55522972 0.55131965 0.56964809 0.64711633
+  0.         0.         0.         0.         0.         0.        ]]
+episode:49,steps:0,selected_action:3,reward:0,state[[0.57575758 0.59628543 0.55522972 0.55131965 0.56964809 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.59628543 0.55522972 0.55131965 0.56964809 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.59628543 0.55522972 0.55131965 0.56964809 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57575758 0.59628543 0.55522972 0.55131965 0.56964809 0.64711633
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:49,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:49,steps:1,selected_action:3,reward:0,state[[ 0.57575758  0.59628543  0.55522972  0.55131965  0.56964809  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57575758  0.59628543  0.55522972  0.55131965  0.56964809  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57575758  0.59628543  0.55522972  0.55131965  0.56964809  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58553275  0.6001955   0.52492669  0.51515152  0.55645161  0.62658846
+   0.00977517  0.00391007 -0.03030303 -0.03616813 -0.01319648 -0.02052786]]
+actNumber:0,episode:49,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:49,steps:2,selected_action:3,reward:0,state[[ 0.57575758  0.59628543  0.55522972  0.55131965  0.56964809  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57575758  0.59628543  0.55522972  0.55131965  0.56964809  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58553275  0.6001955   0.52492669  0.51515152  0.55645161  0.62658846
+   0.00977517  0.00391007 -0.03030303 -0.03616813 -0.01319648 -0.02052786]
+ [ 0.59824047  0.61485826  0.51906158  0.51906158  0.56280547  0.64320626
+   0.01270772  0.01466276 -0.0058651   0.00391007  0.00635386  0.01661779]]
+actNumber:0,episode:49,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:49,steps:3,selected_action:3,reward:0,state[[ 0.57575758  0.59628543  0.55522972  0.55131965  0.56964809  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58553275  0.6001955   0.52492669  0.51515152  0.55645161  0.62658846
+   0.00977517  0.00391007 -0.03030303 -0.03616813 -0.01319648 -0.02052786]
+ [ 0.59824047  0.61485826  0.51906158  0.51906158  0.56280547  0.64320626
+   0.01270772  0.01466276 -0.0058651   0.00391007  0.00635386  0.01661779]
+ [ 0.60606061  0.62365591  0.49560117  0.49951124  0.55620723  0.63831867
+   0.00782014  0.00879765 -0.02346041 -0.01955034 -0.00659824 -0.00488759]]
+actNumber:0,episode:49,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:49,steps:4,selected_action:2,reward:0,state[[ 0.58553275  0.6001955   0.52492669  0.51515152  0.55645161  0.62658846
+   0.00977517  0.00391007 -0.03030303 -0.03616813 -0.01319648 -0.02052786]
+ [ 0.59824047  0.61485826  0.51906158  0.51906158  0.56280547  0.64320626
+   0.01270772  0.01466276 -0.0058651   0.00391007  0.00635386  0.01661779]
+ [ 0.60606061  0.62365591  0.49560117  0.49951124  0.55620723  0.63831867
+   0.00782014  0.00879765 -0.02346041 -0.01955034 -0.00659824 -0.00488759]
+ [ 0.59824047  0.61290323  0.45747801  0.47605083  0.53616813  0.61681329
+  -0.00782014 -0.01075269 -0.03812317 -0.02346041 -0.0200391  -0.02150538]]
+actNumber:0,episode:49,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '→' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:49,steps:5,selected_action:3,reward:0,state[[ 0.59824047  0.61485826  0.51906158  0.51906158  0.56280547  0.64320626
+   0.01270772  0.01466276 -0.0058651   0.00391007  0.00635386  0.01661779]
+ [ 0.60606061  0.62365591  0.49560117  0.49951124  0.55620723  0.63831867
+   0.00782014  0.00879765 -0.02346041 -0.01955034 -0.00659824 -0.00488759]
+ [ 0.59824047  0.61290323  0.45747801  0.47605083  0.53616813  0.61681329
+  -0.00782014 -0.01075269 -0.03812317 -0.02346041 -0.0200391  -0.02150538]
+ [ 0.60606061  0.62365591  0.49560117  0.49951124  0.55620723  0.63831867
+   0.00782014  0.01075269  0.03812317  0.02346041  0.0200391   0.02150538]]
+actNumber:0,episode:49,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:49,steps:6,selected_action:3,reward:0,state[[ 0.60606061  0.62365591  0.49560117  0.49951124  0.55620723  0.63831867
+   0.00782014  0.00879765 -0.02346041 -0.01955034 -0.00659824 -0.00488759]
+ [ 0.59824047  0.61290323  0.45747801  0.47605083  0.53616813  0.61681329
+  -0.00782014 -0.01075269 -0.03812317 -0.02346041 -0.0200391  -0.02150538]
+ [ 0.60606061  0.62365591  0.49560117  0.49951124  0.55620723  0.63831867
+   0.00782014  0.01075269  0.03812317  0.02346041  0.0200391   0.02150538]
+ [ 0.59824047  0.61290323  0.45747801  0.47605083  0.53616813  0.61681329
+  -0.00782014 -0.01075269 -0.03812317 -0.02346041 -0.0200391  -0.02150538]]
+actNumber:0,episode:49,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:49,steps:7,selected_action:3,reward:-1,state[[ 0.59824047  0.61290323  0.45747801  0.47605083  0.53616813  0.61681329
+  -0.00782014 -0.01075269 -0.03812317 -0.02346041 -0.0200391  -0.02150538]
+ [ 0.60606061  0.62365591  0.49560117  0.49951124  0.55620723  0.63831867
+   0.00782014  0.01075269  0.03812317  0.02346041  0.0200391   0.02150538]
+ [ 0.59824047  0.61290323  0.45747801  0.47605083  0.53616813  0.61681329
+  -0.00782014 -0.01075269 -0.03812317 -0.02346041 -0.0200391  -0.02150538]
+ [ 0.61388074  0.63049853  0.47214076  0.49657869  0.55327468  0.61876833
+   0.01564027  0.01759531  0.01466276  0.02052786  0.01710655  0.00195503]]
+actNumber:0,episode:49,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:49,steps:8,total_reward:-1
+---------finish---------
+---------start---------
+episode:50,initialState:[[0.58357771 0.49853372 0.48191593 0.5826002  0.53665689 0.53763441
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.49853372 0.48191593 0.5826002  0.53665689 0.53763441
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.49853372 0.48191593 0.5826002  0.53665689 0.53763441
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.49853372 0.48191593 0.5826002  0.53665689 0.53763441
+  0.         0.         0.         0.         0.         0.        ]]
+episode:50,steps:0,selected_action:3,reward:0,state[[0.58357771 0.49853372 0.48191593 0.5826002  0.53665689 0.53763441
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.49853372 0.48191593 0.5826002  0.53665689 0.53763441
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.49853372 0.48191593 0.5826002  0.53665689 0.53763441
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.49853372 0.48191593 0.5826002  0.53665689 0.53763441
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:50,step:0
+[['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:50,steps:1,selected_action:3,reward:0,state[[ 0.58357771  0.49853372  0.48191593  0.5826002   0.53665689  0.53763441
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.49853372  0.48191593  0.5826002   0.53665689  0.53763441
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.49853372  0.48191593  0.5826002   0.53665689  0.53763441
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57575758  0.48484848  0.47605083  0.57478006  0.52785924  0.55034213
+  -0.00782014 -0.01368524 -0.0058651  -0.00782014 -0.00879765  0.01270772]]
+actNumber:0,episode:50,step:1
+[['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:50,steps:2,selected_action:3,reward:-1,state[[ 0.58357771  0.49853372  0.48191593  0.5826002   0.53665689  0.53763441
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.49853372  0.48191593  0.5826002   0.53665689  0.53763441
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57575758  0.48484848  0.47605083  0.57478006  0.52785924  0.55034213
+  -0.00782014 -0.01368524 -0.0058651  -0.00782014 -0.00879765  0.01270772]
+ [ 0.5943304   0.49462366  0.48289345  0.56695992  0.53470186  0.54252199
+   0.01857283  0.00977517  0.00684262 -0.00782014  0.00684262 -0.00782014]]
+actNumber:0,episode:50,step:2
+[['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:50,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:51,initialState:[[0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]]
+episode:51,steps:0,selected_action:3,reward:0,state[[0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:51,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']]
+episode:51,steps:1,selected_action:3,reward:0,state[[0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53958944 0.55034213 0.60410557 0.50928641 0.55083089 0.57478006
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54740958 0.58162268 0.61681329 0.51612903 0.56549365 0.6001955
+  0.00782014 0.03128055 0.01270772 0.00684262 0.01466276 0.02541544]]
+actNumber:0,episode:51,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']]
+episode:51,steps:2,selected_action:3,reward:0,state[[ 0.53958944  0.55034213  0.60410557  0.50928641  0.55083089  0.57478006
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53958944  0.55034213  0.60410557  0.50928641  0.55083089  0.57478006
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54740958  0.58162268  0.61681329  0.51612903  0.56549365  0.6001955
+   0.00782014  0.03128055  0.01270772  0.00684262  0.01466276  0.02541544]
+ [ 0.54056696  0.57086999  0.60410557  0.50537634  0.55522972  0.59335288
+  -0.00684262 -0.01075269 -0.01270772 -0.01075269 -0.01026393 -0.00684262]]
+actNumber:0,episode:51,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']]
+episode:51,steps:3,selected_action:3,reward:0,state[[ 0.53958944  0.55034213  0.60410557  0.50928641  0.55083089  0.57478006
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54740958  0.58162268  0.61681329  0.51612903  0.56549365  0.6001955
+   0.00782014  0.03128055  0.01270772  0.00684262  0.01466276  0.02541544]
+ [ 0.54056696  0.57086999  0.60410557  0.50537634  0.55522972  0.59335288
+  -0.00684262 -0.01075269 -0.01270772 -0.01075269 -0.01026393 -0.00684262]
+ [ 0.55229717  0.58944281  0.61485826  0.51319648  0.56744868  0.60215054
+   0.0117302   0.01857282  0.01075269  0.00782014  0.01221896  0.00879765]]
+actNumber:0,episode:51,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']]
+episode:51,steps:4,selected_action:3,reward:0,state[[ 0.54740958  0.58162268  0.61681329  0.51612903  0.56549365  0.6001955
+   0.00782014  0.03128055  0.01270772  0.00684262  0.01466276  0.02541544]
+ [ 0.54056696  0.57086999  0.60410557  0.50537634  0.55522972  0.59335288
+  -0.00684262 -0.01075269 -0.01270772 -0.01075269 -0.01026393 -0.00684262]
+ [ 0.55229717  0.58944281  0.61485826  0.51319648  0.56744868  0.60215054
+   0.0117302   0.01857282  0.01075269  0.00782014  0.01221896  0.00879765]
+ [ 0.5542522   0.60606061  0.60606061  0.50635386  0.56818182  0.6001955
+   0.00195503  0.01661779 -0.00879765 -0.00684262  0.00073314 -0.00195503]]
+actNumber:0,episode:51,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']]
+episode:51,steps:5,selected_action:3,reward:-1,state[[ 0.54056696  0.57086999  0.60410557  0.50537634  0.55522972  0.59335288
+  -0.00684262 -0.01075269 -0.01270772 -0.01075269 -0.01026393 -0.00684262]
+ [ 0.55229717  0.58944281  0.61485826  0.51319648  0.56744868  0.60215054
+   0.0117302   0.01857282  0.01075269  0.00782014  0.01221896  0.00879765]
+ [ 0.5542522   0.60606061  0.60606061  0.50635386  0.56818182  0.6001955
+   0.00195503  0.01661779 -0.00879765 -0.00684262  0.00073314 -0.00195503]
+ [ 0.55034213  0.61290323  0.60801564  0.514174    0.57135875  0.61094819
+  -0.00391007  0.00684262  0.00195503  0.00782014  0.00317693  0.01075269]]
+actNumber:0,episode:51,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']]
+episode:51,steps:6,total_reward:-1
+---------finish---------
+---------start---------
+episode:52,initialState:[[0.58357771 0.63831867 0.57771261 0.51612903 0.57893451 0.63636364
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.63831867 0.57771261 0.51612903 0.57893451 0.63636364
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.63831867 0.57771261 0.51612903 0.57893451 0.63636364
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.63831867 0.57771261 0.51612903 0.57893451 0.63636364
+  0.         0.         0.         0.         0.         0.        ]]
+episode:52,steps:0,selected_action:3,reward:0,state[[0.58357771 0.63831867 0.57771261 0.51612903 0.57893451 0.63636364
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.63831867 0.57771261 0.51612903 0.57893451 0.63636364
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.63831867 0.57771261 0.51612903 0.57893451 0.63636364
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58357771 0.63831867 0.57771261 0.51612903 0.57893451 0.63636364
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:52,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:52,steps:1,selected_action:3,reward:0,state[[ 0.58357771  0.63831867  0.57771261  0.51612903  0.57893451  0.63636364
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.63831867  0.57771261  0.51612903  0.57893451  0.63636364
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.63831867  0.57771261  0.51612903  0.57893451  0.63636364
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5884653   0.64320626  0.56500489  0.51906158  0.57893451  0.63245357
+   0.00488758  0.00488759 -0.01270772  0.00293255  0.         -0.00391007]]
+actNumber:0,episode:52,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:52,steps:2,selected_action:3,reward:-1,state[[ 0.58357771  0.63831867  0.57771261  0.51612903  0.57893451  0.63636364
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.63831867  0.57771261  0.51612903  0.57893451  0.63636364
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5884653   0.64320626  0.56500489  0.51906158  0.57893451  0.63245357
+   0.00488758  0.00488759 -0.01270772  0.00293255  0.         -0.00391007]
+ [ 0.57478006  0.63343109  0.54056696  0.51612903  0.56622678  0.63049853
+  -0.01368524 -0.00977517 -0.02443793 -0.00293255 -0.01270772 -0.00195503]]
+actNumber:0,episode:52,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:52,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:53,initialState:[[0.59042033 0.52297165 0.48484848 0.60606061 0.55107527 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.52297165 0.48484848 0.60606061 0.55107527 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.52297165 0.48484848 0.60606061 0.55107527 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.52297165 0.48484848 0.60606061 0.55107527 0.61876833
+  0.         0.         0.         0.         0.         0.        ]]
+episode:53,steps:0,selected_action:3,reward:0,state[[0.59042033 0.52297165 0.48484848 0.60606061 0.55107527 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.52297165 0.48484848 0.60606061 0.55107527 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.52297165 0.48484848 0.60606061 0.55107527 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.52297165 0.48484848 0.60606061 0.55107527 0.61876833
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:53,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:53,steps:1,selected_action:3,reward:0,state[[ 0.59042033  0.52297165  0.48484848  0.60606061  0.55107527  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59042033  0.52297165  0.48484848  0.60606061  0.55107527  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59042033  0.52297165  0.48484848  0.60606061  0.55107527  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58944281  0.52785924  0.46236559  0.57869013  0.53958944  0.61094819
+  -0.00097752  0.00488759 -0.02248289 -0.02737048 -0.01148583 -0.00782014]]
+actNumber:0,episode:53,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:53,steps:2,selected_action:3,reward:0,state[[ 0.59042033  0.52297165  0.48484848  0.60606061  0.55107527  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59042033  0.52297165  0.48484848  0.60606061  0.55107527  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58944281  0.52785924  0.46236559  0.57869013  0.53958944  0.61094819
+  -0.00097752  0.00488759 -0.02248289 -0.02737048 -0.01148583 -0.00782014]
+ [ 0.59921799  0.54740958  0.46725318  0.57478006  0.5471652   0.61876833
+   0.00977517  0.01955034  0.00488759 -0.00391007  0.00757576  0.00782014]]
+actNumber:0,episode:53,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:53,steps:3,selected_action:3,reward:0,state[[ 0.59042033  0.52297165  0.48484848  0.60606061  0.55107527  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58944281  0.52785924  0.46236559  0.57869013  0.53958944  0.61094819
+  -0.00097752  0.00488759 -0.02248289 -0.02737048 -0.01148583 -0.00782014]
+ [ 0.59921799  0.54740958  0.46725318  0.57478006  0.5471652   0.61876833
+   0.00977517  0.01955034  0.00488759 -0.00391007  0.00757576  0.00782014]
+ [ 0.61290323  0.55913978  0.46529814  0.54740958  0.54618768  0.60117302
+   0.01368524  0.0117302  -0.00195503 -0.02737048 -0.00097752 -0.01759531]]
+actNumber:0,episode:53,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:53,steps:4,selected_action:3,reward:0,state[[ 0.58944281  0.52785924  0.46236559  0.57869013  0.53958944  0.61094819
+  -0.00097752  0.00488759 -0.02248289 -0.02737048 -0.01148583 -0.00782014]
+ [ 0.59921799  0.54740958  0.46725318  0.57478006  0.5471652   0.61876833
+   0.00977517  0.01955034  0.00488759 -0.00391007  0.00757576  0.00782014]
+ [ 0.61290323  0.55913978  0.46529814  0.54740958  0.54618768  0.60117302
+   0.01368524  0.0117302  -0.00195503 -0.02737048 -0.00097752 -0.01759531]
+ [ 0.62463343  0.57575758  0.48680352  0.55229717  0.55987292  0.60997067
+   0.0117302   0.01661779  0.02150538  0.00488759  0.01368524  0.00879765]]
+actNumber:0,episode:53,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:53,steps:5,selected_action:3,reward:-1,state[[ 0.59921799  0.54740958  0.46725318  0.57478006  0.5471652   0.61876833
+   0.00977517  0.01955034  0.00488759 -0.00391007  0.00757576  0.00782014]
+ [ 0.61290323  0.55913978  0.46529814  0.54740958  0.54618768  0.60117302
+   0.01368524  0.0117302  -0.00195503 -0.02737048 -0.00097752 -0.01759531]
+ [ 0.62463343  0.57575758  0.48680352  0.55229717  0.55987292  0.60997067
+   0.0117302   0.01661779  0.02150538  0.00488759  0.01368524  0.00879765]
+ [ 0.6285435   0.57869013  0.485826    0.52688172  0.55498534  0.59139785
+   0.00391007  0.00293255 -0.00097752 -0.02541545 -0.00488759 -0.01857283]]
+actNumber:0,episode:53,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:53,steps:6,total_reward:-1
+---------finish---------
+---------start---------
+episode:54,initialState:[[0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]]
+episode:54,steps:0,selected_action:3,reward:0,state[[0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:54,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']]
+episode:54,steps:1,selected_action:3,reward:-1,state[[0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51808407 0.57575758 0.56793744 0.46041056 0.53054741 0.57380254
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52199414 0.58455523 0.57086999 0.46432063 0.535435   0.57771261
+  0.00391007 0.00879765 0.00293255 0.00391007 0.00488758 0.00391007]]
+actNumber:0,episode:54,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']]
+episode:54,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:55,initialState:[[0.53079179 0.52981427 0.55131965 0.5943304  0.55156403 0.6001955
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53079179 0.52981427 0.55131965 0.5943304  0.55156403 0.6001955
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53079179 0.52981427 0.55131965 0.5943304  0.55156403 0.6001955
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53079179 0.52981427 0.55131965 0.5943304  0.55156403 0.6001955
+  0.         0.         0.         0.         0.         0.        ]]
+episode:55,steps:0,selected_action:3,reward:0,state[[0.53079179 0.52981427 0.55131965 0.5943304  0.55156403 0.6001955
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53079179 0.52981427 0.55131965 0.5943304  0.55156403 0.6001955
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53079179 0.52981427 0.55131965 0.5943304  0.55156403 0.6001955
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53079179 0.52981427 0.55131965 0.5943304  0.55156403 0.6001955
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:55,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'x' '←']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:55,steps:1,selected_action:3,reward:0,state[[ 0.53079179  0.52981427  0.55131965  0.5943304   0.55156403  0.6001955
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53079179  0.52981427  0.55131965  0.5943304   0.55156403  0.6001955
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53079179  0.52981427  0.55131965  0.5943304   0.55156403  0.6001955
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55229717  0.54447703  0.54740958  0.5943304   0.55962854  0.61681329
+   0.02150538  0.01466276 -0.00391007  0.          0.00806452  0.01661779]]
+actNumber:0,episode:55,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '←']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:55,steps:2,selected_action:1,reward:0,state[[ 0.53079179  0.52981427  0.55131965  0.5943304   0.55156403  0.6001955
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53079179  0.52981427  0.55131965  0.5943304   0.55156403  0.6001955
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55229717  0.54447703  0.54740958  0.5943304   0.55962854  0.61681329
+   0.02150538  0.01466276 -0.00391007  0.          0.00806452  0.01661779]
+ [ 0.56695992  0.5601173   0.52883676  0.57966764  0.55889541  0.62170088
+   0.01466276  0.01564027 -0.01857282 -0.01466276 -0.00073314  0.00488759]]
+actNumber:0,episode:55,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '←']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:55,steps:3,selected_action:3,reward:0,state[[ 0.53079179  0.52981427  0.55131965  0.5943304   0.55156403  0.6001955
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55229717  0.54447703  0.54740958  0.5943304   0.55962854  0.61681329
+   0.02150538  0.01466276 -0.00391007  0.          0.00806452  0.01661779]
+ [ 0.56695992  0.5601173   0.52883676  0.57966764  0.55889541  0.62170088
+   0.01466276  0.01564027 -0.01857282 -0.01466276 -0.00073314  0.00488759]
+ [ 0.58357771  0.55034213  0.514174    0.59139785  0.55987292  0.61388074
+   0.01661779 -0.00977517 -0.01466276  0.0117302   0.00097752 -0.00782014]]
+actNumber:0,episode:55,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '←']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:55,steps:4,selected_action:3,reward:0,state[[ 0.55229717  0.54447703  0.54740958  0.5943304   0.55962854  0.61681329
+   0.02150538  0.01466276 -0.00391007  0.          0.00806452  0.01661779]
+ [ 0.56695992  0.5601173   0.52883676  0.57966764  0.55889541  0.62170088
+   0.01466276  0.01564027 -0.01857282 -0.01466276 -0.00073314  0.00488759]
+ [ 0.58357771  0.55034213  0.514174    0.59139785  0.55987292  0.61388074
+   0.01661779 -0.00977517 -0.01466276  0.0117302   0.00097752 -0.00782014]
+ [ 0.59237537  0.56304985  0.49951124  0.5826002   0.55938416  0.61876833
+   0.00879765  0.01270772 -0.01466276 -0.00879765 -0.00048876  0.00488759]]
+actNumber:0,episode:55,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '←']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:55,steps:5,selected_action:3,reward:0,state[[ 0.56695992  0.5601173   0.52883676  0.57966764  0.55889541  0.62170088
+   0.01466276  0.01564027 -0.01857282 -0.01466276 -0.00073314  0.00488759]
+ [ 0.58357771  0.55034213  0.514174    0.59139785  0.55987292  0.61388074
+   0.01661779 -0.00977517 -0.01466276  0.0117302   0.00097752 -0.00782014]
+ [ 0.59237537  0.56304985  0.49951124  0.5826002   0.55938416  0.61876833
+   0.00879765  0.01270772 -0.01466276 -0.00879765 -0.00048876  0.00488759]
+ [ 0.59824047  0.57478006  0.47702835  0.56304985  0.55327468  0.61876833
+   0.0058651   0.01173021 -0.02248289 -0.01955034 -0.00610948  0.        ]]
+actNumber:0,episode:55,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '←']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:55,steps:6,selected_action:1,reward:0,state[[ 0.58357771  0.55034213  0.514174    0.59139785  0.55987292  0.61388074
+   0.01661779 -0.00977517 -0.01466276  0.0117302   0.00097752 -0.00782014]
+ [ 0.59237537  0.56304985  0.49951124  0.5826002   0.55938416  0.61876833
+   0.00879765  0.01270772 -0.01466276 -0.00879765 -0.00048876  0.00488759]
+ [ 0.59824047  0.57478006  0.47702835  0.56304985  0.55327468  0.61876833
+   0.0058651   0.01173021 -0.02248289 -0.01955034 -0.00610948  0.        ]
+ [ 0.60215054  0.58162268  0.46138807  0.53958944  0.54618768  0.61388074
+   0.00391007  0.00684262 -0.01564027 -0.02346041 -0.007087   -0.00488759]]
+actNumber:0,episode:55,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '←']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:55,steps:7,selected_action:3,reward:0,state[[ 0.59237537  0.56304985  0.49951124  0.5826002   0.55938416  0.61876833
+   0.00879765  0.01270772 -0.01466276 -0.00879765 -0.00048876  0.00488759]
+ [ 0.59824047  0.57478006  0.47702835  0.56304985  0.55327468  0.61876833
+   0.0058651   0.01173021 -0.02248289 -0.01955034 -0.00610948  0.        ]
+ [ 0.60215054  0.58162268  0.46138807  0.53958944  0.54618768  0.61388074
+   0.00391007  0.00684262 -0.01564027 -0.02346041 -0.007087   -0.00488759]
+ [ 0.60215054  0.55718475  0.4516129   0.53958944  0.53763441  0.5943304
+   0.         -0.02443793 -0.00977517  0.         -0.00855327 -0.01955034]]
+actNumber:0,episode:55,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '←']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:55,steps:8,selected_action:3,reward:0,state[[ 0.59824047  0.57478006  0.47702835  0.56304985  0.55327468  0.61876833
+   0.0058651   0.01173021 -0.02248289 -0.01955034 -0.00610948  0.        ]
+ [ 0.60215054  0.58162268  0.46138807  0.53958944  0.54618768  0.61388074
+   0.00391007  0.00684262 -0.01564027 -0.02346041 -0.007087   -0.00488759]
+ [ 0.60215054  0.55718475  0.4516129   0.53958944  0.53763441  0.5943304
+   0.         -0.02443793 -0.00977517  0.         -0.00855327 -0.01955034]
+ [ 0.61094819  0.56695992  0.45650049  0.52199414  0.53910068  0.5884653
+   0.00879765  0.00977517  0.00488759 -0.01759531  0.00146627 -0.0058651 ]]
+actNumber:0,episode:55,step:8
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '←']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:55,steps:9,selected_action:3,reward:-1,state[[ 0.60215054  0.58162268  0.46138807  0.53958944  0.54618768  0.61388074
+   0.00391007  0.00684262 -0.01564027 -0.02346041 -0.007087   -0.00488759]
+ [ 0.60215054  0.55718475  0.4516129   0.53958944  0.53763441  0.5943304
+   0.         -0.02443793 -0.00977517  0.         -0.00855327 -0.01955034]
+ [ 0.61094819  0.56695992  0.45650049  0.52199414  0.53910068  0.5884653
+   0.00879765  0.00977517  0.00488759 -0.01759531  0.00146627 -0.0058651 ]
+ [ 0.61485826  0.57184751  0.46236559  0.50928641  0.53958944  0.58162268
+   0.00391007  0.00488758  0.0058651  -0.01270772  0.00048876 -0.00684262]]
+actNumber:0,episode:55,step:9
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '←']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:55,steps:10,total_reward:-1
+---------finish---------
+---------start---------
+episode:56,initialState:[[0.61876833 0.6226784  0.47116325 0.49169111 0.55107527 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.6226784  0.47116325 0.49169111 0.55107527 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.6226784  0.47116325 0.49169111 0.55107527 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.6226784  0.47116325 0.49169111 0.55107527 0.6226784
+  0.         0.         0.         0.         0.         0.        ]]
+episode:56,steps:0,selected_action:3,reward:0,state[[0.61876833 0.6226784  0.47116325 0.49169111 0.55107527 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.6226784  0.47116325 0.49169111 0.55107527 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.6226784  0.47116325 0.49169111 0.55107527 0.6226784
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61876833 0.6226784  0.47116325 0.49169111 0.55107527 0.6226784
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:56,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:56,steps:1,selected_action:3,reward:-1,state[[ 0.61876833  0.6226784   0.47116325  0.49169111  0.55107527  0.6226784
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61876833  0.6226784   0.47116325  0.49169111  0.55107527  0.6226784
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61876833  0.6226784   0.47116325  0.49169111  0.55107527  0.6226784
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60410557  0.60703812  0.45356794  0.47507331  0.53494624  0.60508309
+  -0.01466276 -0.01564027 -0.01759531 -0.01661779 -0.01612903 -0.01759531]]
+actNumber:0,episode:56,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:56,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:57,initialState:[[0.59042033 0.49951124 0.46529814 0.57184751 0.53176931 0.57966764
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.49951124 0.46529814 0.57184751 0.53176931 0.57966764
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.49951124 0.46529814 0.57184751 0.53176931 0.57966764
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.49951124 0.46529814 0.57184751 0.53176931 0.57966764
+  0.         0.         0.         0.         0.         0.        ]]
+episode:57,steps:0,selected_action:3,reward:0,state[[0.59042033 0.49951124 0.46529814 0.57184751 0.53176931 0.57966764
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.49951124 0.46529814 0.57184751 0.53176931 0.57966764
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.49951124 0.46529814 0.57184751 0.53176931 0.57966764
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59042033 0.49951124 0.46529814 0.57184751 0.53176931 0.57966764
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:57,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:57,steps:1,selected_action:3,reward:0,state[[ 0.59042033  0.49951124  0.46529814  0.57184751  0.53176931  0.57966764
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59042033  0.49951124  0.46529814  0.57184751  0.53176931  0.57966764
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59042033  0.49951124  0.46529814  0.57184751  0.53176931  0.57966764
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60703812  0.51319648  0.46725318  0.54936461  0.5342131   0.56402737
+   0.01661779  0.01368524  0.00195503 -0.02248289  0.00244379 -0.01564027]]
+actNumber:0,episode:57,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:57,steps:2,selected_action:3,reward:-1,state[[ 0.59042033  0.49951124  0.46529814  0.57184751  0.53176931  0.57966764
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59042033  0.49951124  0.46529814  0.57184751  0.53176931  0.57966764
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60703812  0.51319648  0.46725318  0.54936461  0.5342131   0.56402737
+   0.01661779  0.01368524  0.00195503 -0.02248289  0.00244379 -0.01564027]
+ [ 0.6001955   0.51515152  0.47800586  0.5542522   0.53690127  0.57771261
+  -0.00684262  0.00195503  0.01075269  0.00488758  0.00268817  0.01368524]]
+actNumber:0,episode:57,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:57,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:58,initialState:[[0.53372434 0.60508309 0.57282502 0.47605083 0.54692082 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53372434 0.60508309 0.57282502 0.47605083 0.54692082 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53372434 0.60508309 0.57282502 0.47605083 0.54692082 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53372434 0.60508309 0.57282502 0.47605083 0.54692082 0.59530792
+  0.         0.         0.         0.         0.         0.        ]]
+episode:58,steps:0,selected_action:3,reward:0,state[[0.53372434 0.60508309 0.57282502 0.47605083 0.54692082 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53372434 0.60508309 0.57282502 0.47605083 0.54692082 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53372434 0.60508309 0.57282502 0.47605083 0.54692082 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53372434 0.60508309 0.57282502 0.47605083 0.54692082 0.59530792
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:58,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:58,steps:1,selected_action:3,reward:0,state[[ 0.53372434  0.60508309  0.57282502  0.47605083  0.54692082  0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53372434  0.60508309  0.57282502  0.47605083  0.54692082  0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53372434  0.60508309  0.57282502  0.47605083  0.54692082  0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53470186  0.61192571  0.56695992  0.48387097  0.54936461  0.60312805
+   0.00097752  0.00684262 -0.0058651   0.00782014  0.00244379  0.00782014]]
+actNumber:0,episode:58,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:58,steps:2,selected_action:3,reward:-1,state[[ 0.53372434  0.60508309  0.57282502  0.47605083  0.54692082  0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53372434  0.60508309  0.57282502  0.47605083  0.54692082  0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53470186  0.61192571  0.56695992  0.48387097  0.54936461  0.60312805
+   0.00097752  0.00684262 -0.0058651   0.00782014  0.00244379  0.00782014]
+ [ 0.52981427  0.60606061  0.55034213  0.47800586  0.54105572  0.59921799
+  -0.00488758 -0.0058651  -0.01661779 -0.0058651  -0.0083089  -0.00391007]]
+actNumber:0,episode:58,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:58,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:59,initialState:[[0.58455523 0.5943304  0.49462366 0.51124145 0.54618768 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.5943304  0.49462366 0.51124145 0.54618768 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.5943304  0.49462366 0.51124145 0.54618768 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.5943304  0.49462366 0.51124145 0.54618768 0.59139785
+  0.         0.         0.         0.         0.         0.        ]]
+episode:59,steps:0,selected_action:3,reward:0,state[[0.58455523 0.5943304  0.49462366 0.51124145 0.54618768 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.5943304  0.49462366 0.51124145 0.54618768 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.5943304  0.49462366 0.51124145 0.54618768 0.59139785
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58455523 0.5943304  0.49462366 0.51124145 0.54618768 0.59139785
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:59,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:59,steps:1,selected_action:3,reward:0,state[[ 0.58455523  0.5943304   0.49462366  0.51124145  0.54618768  0.59139785
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58455523  0.5943304   0.49462366  0.51124145  0.54618768  0.59139785
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58455523  0.5943304   0.49462366  0.51124145  0.54618768  0.59139785
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59824047  0.60703812  0.47702835  0.48778104  0.54252199  0.58651026
+   0.01368524  0.01270772 -0.01759531 -0.02346041 -0.00366569 -0.00488759]]
+actNumber:0,episode:59,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:59,steps:2,selected_action:3,reward:0,state[[ 0.58455523  0.5943304   0.49462366  0.51124145  0.54618768  0.59139785
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58455523  0.5943304   0.49462366  0.51124145  0.54618768  0.59139785
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59824047  0.60703812  0.47702835  0.48778104  0.54252199  0.58651026
+   0.01368524  0.01270772 -0.01759531 -0.02346041 -0.00366569 -0.00488759]
+ [ 0.60899316  0.61681329  0.46138807  0.47214076  0.53983382  0.58357771
+   0.01075269  0.00977517 -0.01564027 -0.01564027 -0.00268817 -0.00293255]]
+actNumber:0,episode:59,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:59,steps:3,selected_action:3,reward:-1,state[[ 0.58455523  0.5943304   0.49462366  0.51124145  0.54618768  0.59139785
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59824047  0.60703812  0.47702835  0.48778104  0.54252199  0.58651026
+   0.01368524  0.01270772 -0.01759531 -0.02346041 -0.00366569 -0.00488759]
+ [ 0.60899316  0.61681329  0.46138807  0.47214076  0.53983382  0.58357771
+   0.01075269  0.00977517 -0.01564027 -0.01564027 -0.00268817 -0.00293255]
+ [ 0.61192571  0.62072336  0.46138807  0.47507331  0.54227762  0.58553275
+   0.00293255  0.00391007  0.          0.00293255  0.00244379  0.00195503]]
+actNumber:0,episode:59,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:59,steps:4,total_reward:-1
+---------finish---------
+---------start---------
+episode:60,initialState:[[0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]]
+episode:60,steps:0,selected_action:3,reward:0,state[[0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:60,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'x' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:60,steps:1,selected_action:3,reward:0,state[[0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5601173  0.49853372 0.49364614 0.60703812 0.53983382 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58064516 0.50830889 0.49560117 0.61192571 0.54912023 0.60703812
+  0.02052786 0.00977517 0.00195503 0.00488759 0.00928641 0.02052786]]
+actNumber:0,episode:60,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:60,steps:2,selected_action:3,reward:0,state[[ 0.5601173   0.49853372  0.49364614  0.60703812  0.53983382  0.58651026
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5601173   0.49853372  0.49364614  0.60703812  0.53983382  0.58651026
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58064516  0.50830889  0.49560117  0.61192571  0.54912023  0.60703812
+   0.02052786  0.00977517  0.00195503  0.00488759  0.00928641  0.02052786]
+ [ 0.58651026  0.51515152  0.46920821  0.58455523  0.53885631  0.60215054
+   0.0058651   0.00684262 -0.02639296 -0.02737048 -0.01026393 -0.00488759]]
+actNumber:0,episode:60,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:60,steps:3,selected_action:4,reward:0,state[[ 0.5601173   0.49853372  0.49364614  0.60703812  0.53983382  0.58651026
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58064516  0.50830889  0.49560117  0.61192571  0.54912023  0.60703812
+   0.02052786  0.00977517  0.00195503  0.00488759  0.00928641  0.02052786]
+ [ 0.58651026  0.51515152  0.46920821  0.58455523  0.53885631  0.60215054
+   0.0058651   0.00684262 -0.02639296 -0.02737048 -0.01026393 -0.00488759]
+ [ 0.59237537  0.54056696  0.47116325  0.58455523  0.5471652   0.62365591
+   0.0058651   0.02541545  0.00195503  0.          0.00830889  0.02150538]]
+actNumber:0,episode:60,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:60,steps:4,selected_action:3,reward:0,state[[ 0.58064516  0.50830889  0.49560117  0.61192571  0.54912023  0.60703812
+   0.02052786  0.00977517  0.00195503  0.00488759  0.00928641  0.02052786]
+ [ 0.58651026  0.51515152  0.46920821  0.58455523  0.53885631  0.60215054
+   0.0058651   0.00684262 -0.02639296 -0.02737048 -0.01026393 -0.00488759]
+ [ 0.59237537  0.54056696  0.47116325  0.58455523  0.5471652   0.62365591
+   0.0058651   0.02541545  0.00195503  0.          0.00830889  0.02150538]
+ [ 0.59237537  0.54056696  0.47116325  0.58455523  0.5471652   0.62365591
+   0.          0.          0.          0.          0.          0.        ]]
+actNumber:0,episode:60,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:60,steps:5,selected_action:3,reward:0,state[[ 0.58651026  0.51515152  0.46920821  0.58455523  0.53885631  0.60215054
+   0.0058651   0.00684262 -0.02639296 -0.02737048 -0.01026393 -0.00488759]
+ [ 0.59237537  0.54056696  0.47116325  0.58455523  0.5471652   0.62365591
+   0.0058651   0.02541545  0.00195503  0.          0.00830889  0.02150538]
+ [ 0.59237537  0.54056696  0.47116325  0.58455523  0.5471652   0.62365591
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59921799  0.55229717  0.46138807  0.56207234  0.54374389  0.61485826
+   0.00684262  0.0117302  -0.00977517 -0.02248289 -0.00342131 -0.00879765]]
+actNumber:0,episode:60,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:60,steps:6,selected_action:3,reward:0,state[[ 0.59237537  0.54056696  0.47116325  0.58455523  0.5471652   0.62365591
+   0.0058651   0.02541545  0.00195503  0.          0.00830889  0.02150538]
+ [ 0.59237537  0.54056696  0.47116325  0.58455523  0.5471652   0.62365591
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59921799  0.55229717  0.46138807  0.56207234  0.54374389  0.61485826
+   0.00684262  0.0117302  -0.00977517 -0.02248289 -0.00342131 -0.00879765]
+ [ 0.61876833  0.57478006  0.48093842  0.56402737  0.55962854  0.6226784
+   0.01955034  0.02248289  0.01955034  0.00195503  0.01588465  0.00782014]]
+actNumber:0,episode:60,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:60,steps:7,selected_action:3,reward:0,state[[ 0.59237537  0.54056696  0.47116325  0.58455523  0.5471652   0.62365591
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59921799  0.55229717  0.46138807  0.56207234  0.54374389  0.61485826
+   0.00684262  0.0117302  -0.00977517 -0.02248289 -0.00342131 -0.00879765]
+ [ 0.61876833  0.57478006  0.48093842  0.56402737  0.55962854  0.6226784
+   0.01955034  0.02248289  0.01955034  0.00195503  0.01588465  0.00782014]
+ [ 0.6226784   0.57086999  0.47507331  0.53567937  0.55107527  0.5943304
+   0.00391007 -0.00391007 -0.0058651  -0.028348   -0.00855327 -0.028348  ]]
+actNumber:0,episode:60,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:60,steps:8,selected_action:3,reward:-1,state[[ 0.59921799  0.55229717  0.46138807  0.56207234  0.54374389  0.61485826
+   0.00684262  0.0117302  -0.00977517 -0.02248289 -0.00342131 -0.00879765]
+ [ 0.61876833  0.57478006  0.48093842  0.56402737  0.55962854  0.6226784
+   0.01955034  0.02248289  0.01955034  0.00195503  0.01588465  0.00782014]
+ [ 0.6226784   0.57086999  0.47507331  0.53567937  0.55107527  0.5943304
+   0.00391007 -0.00391007 -0.0058651  -0.028348   -0.00855327 -0.028348  ]
+ [ 0.62952102  0.57966764  0.48680352  0.5259042   0.5554741   0.59237537
+   0.00684262  0.00879765  0.0117302  -0.00977517  0.00439883 -0.00195503]]
+actNumber:0,episode:60,step:8
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:60,steps:9,total_reward:-1
+---------finish---------
+---------start---------
+episode:61,initialState:[[0.56793744 0.58064516 0.52101662 0.54349951 0.55327468 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56793744 0.58064516 0.52101662 0.54349951 0.55327468 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56793744 0.58064516 0.52101662 0.54349951 0.55327468 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56793744 0.58064516 0.52101662 0.54349951 0.55327468 0.62072336
+  0.         0.         0.         0.         0.         0.        ]]
+episode:61,steps:0,selected_action:3,reward:0,state[[0.56793744 0.58064516 0.52101662 0.54349951 0.55327468 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56793744 0.58064516 0.52101662 0.54349951 0.55327468 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56793744 0.58064516 0.52101662 0.54349951 0.55327468 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56793744 0.58064516 0.52101662 0.54349951 0.55327468 0.62072336
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:61,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:61,steps:1,selected_action:3,reward:0,state[[ 0.56793744  0.58064516  0.52101662  0.54349951  0.55327468  0.62072336
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56793744  0.58064516  0.52101662  0.54349951  0.55327468  0.62072336
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56793744  0.58064516  0.52101662  0.54349951  0.55327468  0.62072336
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57869013  0.59139785  0.49853372  0.51906158  0.54692082  0.61974585
+   0.01075269  0.01075269 -0.02248289 -0.02443793 -0.00635386 -0.00097752]]
+actNumber:0,episode:61,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:61,steps:2,selected_action:3,reward:0,state[[ 0.56793744  0.58064516  0.52101662  0.54349951  0.55327468  0.62072336
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56793744  0.58064516  0.52101662  0.54349951  0.55327468  0.62072336
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57869013  0.59139785  0.49853372  0.51906158  0.54692082  0.61974585
+   0.01075269  0.01075269 -0.02248289 -0.02443793 -0.00635386 -0.00097752]
+ [ 0.58651026  0.59921799  0.47214076  0.49071359  0.53714565  0.61485826
+   0.00782014  0.00782014 -0.02639296 -0.028348   -0.00977517 -0.00488759]]
+actNumber:0,episode:61,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:61,steps:3,selected_action:1,reward:0,state[[ 0.56793744  0.58064516  0.52101662  0.54349951  0.55327468  0.62072336
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57869013  0.59139785  0.49853372  0.51906158  0.54692082  0.61974585
+   0.01075269  0.01075269 -0.02248289 -0.02443793 -0.00635386 -0.00097752]
+ [ 0.58651026  0.59921799  0.47214076  0.49071359  0.53714565  0.61485826
+   0.00782014  0.00782014 -0.02639296 -0.028348   -0.00977517 -0.00488759]
+ [ 0.59139785  0.60215054  0.44965787  0.46823069  0.52785924  0.60801564
+   0.00488759  0.00293255 -0.02248289 -0.02248289 -0.00928641 -0.00684262]]
+actNumber:0,episode:61,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:61,steps:4,selected_action:3,reward:0,state[[ 0.57869013  0.59139785  0.49853372  0.51906158  0.54692082  0.61974585
+   0.01075269  0.01075269 -0.02248289 -0.02443793 -0.00635386 -0.00097752]
+ [ 0.58651026  0.59921799  0.47214076  0.49071359  0.53714565  0.61485826
+   0.00782014  0.00782014 -0.02639296 -0.028348   -0.00977517 -0.00488759]
+ [ 0.59139785  0.60215054  0.44965787  0.46823069  0.52785924  0.60801564
+   0.00488759  0.00293255 -0.02248289 -0.02248289 -0.00928641 -0.00684262]
+ [ 0.61094819  0.60703812  0.46236559  0.49364614  0.54349951  0.60899316
+   0.01955034  0.00488759  0.01270772  0.02541544  0.01564027  0.00097752]]
+actNumber:0,episode:61,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:61,steps:5,selected_action:3,reward:-1,state[[ 0.58651026  0.59921799  0.47214076  0.49071359  0.53714565  0.61485826
+   0.00782014  0.00782014 -0.02639296 -0.028348   -0.00977517 -0.00488759]
+ [ 0.59139785  0.60215054  0.44965787  0.46823069  0.52785924  0.60801564
+   0.00488759  0.00293255 -0.02248289 -0.02248289 -0.00928641 -0.00684262]
+ [ 0.61094819  0.60703812  0.46236559  0.49364614  0.54349951  0.60899316
+   0.01955034  0.00488759  0.01270772  0.02541544  0.01564027  0.00097752]
+ [ 0.61290323  0.60899316  0.46236559  0.47898338  0.54081134  0.60312805
+   0.00195503  0.00195503  0.         -0.01466276 -0.00268817 -0.0058651 ]]
+actNumber:0,episode:61,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:61,steps:6,total_reward:-1
+---------finish---------
+---------start---------
+episode:62,initialState:[[0.55816227 0.56500489 0.54740958 0.55620723 0.55669599 0.62756598
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.56500489 0.54740958 0.55620723 0.55669599 0.62756598
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.56500489 0.54740958 0.55620723 0.55669599 0.62756598
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.56500489 0.54740958 0.55620723 0.55669599 0.62756598
+  0.         0.         0.         0.         0.         0.        ]]
+episode:62,steps:0,selected_action:3,reward:0,state[[0.55816227 0.56500489 0.54740958 0.55620723 0.55669599 0.62756598
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.56500489 0.54740958 0.55620723 0.55669599 0.62756598
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.56500489 0.54740958 0.55620723 0.55669599 0.62756598
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55816227 0.56500489 0.54740958 0.55620723 0.55669599 0.62756598
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:62,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' 'o' 'o' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:62,steps:1,selected_action:3,reward:0,state[[ 0.55816227  0.56500489  0.54740958  0.55620723  0.55669599  0.62756598
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55816227  0.56500489  0.54740958  0.55620723  0.55669599  0.62756598
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55816227  0.56500489  0.54740958  0.55620723  0.55669599  0.62756598
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.59139785  0.53861193  0.54154448  0.56378299  0.62561095
+   0.02541545  0.02639296 -0.00879765 -0.01466276  0.007087   -0.00195503]]
+actNumber:0,episode:62,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' 'o' 'o' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:62,steps:2,selected_action:3,reward:1,state[[ 0.55816227  0.56500489  0.54740958  0.55620723  0.55669599  0.62756598
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55816227  0.56500489  0.54740958  0.55620723  0.55669599  0.62756598
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.59139785  0.53861193  0.54154448  0.56378299  0.62561095
+   0.02541545  0.02639296 -0.00879765 -0.01466276  0.007087   -0.00195503]
+ [ 0.57869013  0.59335288  0.52199414  0.52981427  0.55596285  0.63734115
+  -0.00488759  0.00195503 -0.01661779 -0.0117302  -0.00782014  0.01173021]]
+actNumber:0,episode:62,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' 'o' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:62,steps:3,total_reward:1
+---------finish---------
+---------start---------
+episode:63,initialState:[[0.61388074 0.60508309 0.45454545 0.46920821 0.53567937 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.60508309 0.45454545 0.46920821 0.53567937 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.60508309 0.45454545 0.46920821 0.53567937 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.60508309 0.45454545 0.46920821 0.53567937 0.58651026
+  0.         0.         0.         0.         0.         0.        ]]
+episode:63,steps:0,selected_action:3,reward:-1,state[[0.61388074 0.60508309 0.45454545 0.46920821 0.53567937 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.60508309 0.45454545 0.46920821 0.53567937 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.60508309 0.45454545 0.46920821 0.53567937 0.58651026
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.60508309 0.45454545 0.46920821 0.53567937 0.58651026
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:63,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:63,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:64,initialState:[[0.55718475 0.62952102 0.5943304  0.5200391  0.57526882 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.62952102 0.5943304  0.5200391  0.57526882 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.62952102 0.5943304  0.5200391  0.57526882 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.62952102 0.5943304  0.5200391  0.57526882 0.61876833
+  0.         0.         0.         0.         0.         0.        ]]
+episode:64,steps:0,selected_action:3,reward:0,state[[0.55718475 0.62952102 0.5943304  0.5200391  0.57526882 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.62952102 0.5943304  0.5200391  0.57526882 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.62952102 0.5943304  0.5200391  0.57526882 0.61876833
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.62952102 0.5943304  0.5200391  0.57526882 0.61876833
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:64,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:64,steps:1,selected_action:3,reward:-1,state[[ 0.55718475  0.62952102  0.5943304   0.5200391   0.57526882  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55718475  0.62952102  0.5943304   0.5200391   0.57526882  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55718475  0.62952102  0.5943304   0.5200391   0.57526882  0.61876833
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5483871   0.62561095  0.58651026  0.52394917  0.57111437  0.62658846
+  -0.00879765 -0.00391007 -0.00782014  0.00391007 -0.00415445  0.00782014]]
+actNumber:0,episode:64,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:64,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:65,initialState:[[0.57966764 0.60606061 0.50244379 0.49364614 0.54545455 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57966764 0.60606061 0.50244379 0.49364614 0.54545455 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57966764 0.60606061 0.50244379 0.49364614 0.54545455 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57966764 0.60606061 0.50244379 0.49364614 0.54545455 0.60312805
+  0.         0.         0.         0.         0.         0.        ]]
+episode:65,steps:0,selected_action:3,reward:0,state[[0.57966764 0.60606061 0.50244379 0.49364614 0.54545455 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57966764 0.60606061 0.50244379 0.49364614 0.54545455 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57966764 0.60606061 0.50244379 0.49364614 0.54545455 0.60312805
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57966764 0.60606061 0.50244379 0.49364614 0.54545455 0.60312805
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:65,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:65,steps:1,selected_action:3,reward:0,state[[ 0.57966764  0.60606061  0.50244379  0.49364614  0.54545455  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.60606061  0.50244379  0.49364614  0.54545455  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.60606061  0.50244379  0.49364614  0.54545455  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.60801564  0.47702835  0.46823069  0.5342131   0.60215054
+   0.00391007  0.00195503 -0.02541544 -0.02541544 -0.01124145 -0.00097752]]
+actNumber:0,episode:65,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:65,steps:2,selected_action:3,reward:0,state[[ 0.57966764  0.60606061  0.50244379  0.49364614  0.54545455  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.60606061  0.50244379  0.49364614  0.54545455  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.60801564  0.47702835  0.46823069  0.5342131   0.60215054
+   0.00391007  0.00195503 -0.02541544 -0.02541544 -0.01124145 -0.00097752]
+ [ 0.58553275  0.60899316  0.45259042  0.46138807  0.5271261   0.59921799
+   0.00195503  0.00097752 -0.02443793 -0.00684262 -0.007087   -0.00293255]]
+actNumber:0,episode:65,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:65,steps:3,selected_action:4,reward:0,state[[ 0.57966764  0.60606061  0.50244379  0.49364614  0.54545455  0.60312805
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58357771  0.60801564  0.47702835  0.46823069  0.5342131   0.60215054
+   0.00391007  0.00195503 -0.02541544 -0.02541544 -0.01124145 -0.00097752]
+ [ 0.58553275  0.60899316  0.45259042  0.46138807  0.5271261   0.59921799
+   0.00195503  0.00097752 -0.02443793 -0.00684262 -0.007087   -0.00293255]
+ [ 0.58357771  0.61094819  0.4398827   0.46627566  0.52517106  0.59628543
+  -0.00195503  0.00195503 -0.01270772  0.00488759 -0.00195504 -0.00293255]]
+actNumber:0,episode:65,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:65,steps:4,selected_action:3,reward:-1,state[[ 0.58357771  0.60801564  0.47702835  0.46823069  0.5342131   0.60215054
+   0.00391007  0.00195503 -0.02541544 -0.02541544 -0.01124145 -0.00097752]
+ [ 0.58553275  0.60899316  0.45259042  0.46138807  0.5271261   0.59921799
+   0.00195503  0.00097752 -0.02443793 -0.00684262 -0.007087   -0.00293255]
+ [ 0.58357771  0.61094819  0.4398827   0.46627566  0.52517106  0.59628543
+  -0.00195503  0.00195503 -0.01270772  0.00488759 -0.00195504 -0.00293255]
+ [ 0.58357771  0.61094819  0.4398827   0.46627566  0.52517106  0.59628543
+   0.          0.          0.          0.          0.          0.        ]]
+actNumber:0,episode:65,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:65,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:66,initialState:[[0.53861193 0.61388074 0.55034213 0.47214076 0.54374389 0.58944281
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61388074 0.55034213 0.47214076 0.54374389 0.58944281
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61388074 0.55034213 0.47214076 0.54374389 0.58944281
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61388074 0.55034213 0.47214076 0.54374389 0.58944281
+  0.         0.         0.         0.         0.         0.        ]]
+episode:66,steps:0,selected_action:3,reward:-1,state[[0.53861193 0.61388074 0.55034213 0.47214076 0.54374389 0.58944281
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61388074 0.55034213 0.47214076 0.54374389 0.58944281
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61388074 0.55034213 0.47214076 0.54374389 0.58944281
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61388074 0.55034213 0.47214076 0.54374389 0.58944281
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:66,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:66,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:67,initialState:[[0.53861193 0.61583578 0.5601173  0.48484848 0.54985337 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61583578 0.5601173  0.48484848 0.54985337 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61583578 0.5601173  0.48484848 0.54985337 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61583578 0.5601173  0.48484848 0.54985337 0.60508309
+  0.         0.         0.         0.         0.         0.        ]]
+episode:67,steps:0,selected_action:3,reward:0,state[[0.53861193 0.61583578 0.5601173  0.48484848 0.54985337 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61583578 0.5601173  0.48484848 0.54985337 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61583578 0.5601173  0.48484848 0.54985337 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.61583578 0.5601173  0.48484848 0.54985337 0.60508309
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:67,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:67,steps:1,selected_action:3,reward:0,state[[ 0.53861193  0.61583578  0.5601173   0.48484848  0.54985337  0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53861193  0.61583578  0.5601173   0.48484848  0.54985337  0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53861193  0.61583578  0.5601173   0.48484848  0.54985337  0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53274682  0.61583578  0.55816227  0.49657869  0.55083089  0.61779081
+  -0.0058651   0.         -0.00195503  0.0117302   0.00097752  0.01270772]]
+actNumber:0,episode:67,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:67,steps:2,selected_action:3,reward:-1,state[[ 0.53861193  0.61583578  0.5601173   0.48484848  0.54985337  0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53861193  0.61583578  0.5601173   0.48484848  0.54985337  0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53274682  0.61583578  0.55816227  0.49657869  0.55083089  0.61779081
+  -0.0058651   0.         -0.00195503  0.0117302   0.00097752  0.01270772]
+ [ 0.5601173   0.63147605  0.54056696  0.49560117  0.55694037  0.60410557
+   0.02737048  0.01564027 -0.01759531 -0.00097752  0.00610948 -0.01368524]]
+actNumber:0,episode:67,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:67,steps:3,total_reward:-1
+---------finish---------
+---------start---------
+episode:68,initialState:[[0.53861193 0.48680352 0.45063539 0.6001955  0.51906158 0.55034213
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.48680352 0.45063539 0.6001955  0.51906158 0.55034213
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.48680352 0.45063539 0.6001955  0.51906158 0.55034213
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.48680352 0.45063539 0.6001955  0.51906158 0.55034213
+  0.         0.         0.         0.         0.         0.        ]]
+episode:68,steps:0,selected_action:3,reward:0,state[[0.53861193 0.48680352 0.45063539 0.6001955  0.51906158 0.55034213
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.48680352 0.45063539 0.6001955  0.51906158 0.55034213
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.48680352 0.45063539 0.6001955  0.51906158 0.55034213
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.48680352 0.45063539 0.6001955  0.51906158 0.55034213
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:68,step:0
+[['#' '#' '#' '#' '#' '#' 'x' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:68,steps:1,selected_action:3,reward:0,state[[ 0.53861193  0.48680352  0.45063539  0.6001955   0.51906158  0.55034213
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53861193  0.48680352  0.45063539  0.6001955   0.51906158  0.55034213
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53861193  0.48680352  0.45063539  0.6001955   0.51906158  0.55034213
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56402737  0.49169111  0.45650049  0.5943304   0.52663734  0.55816227
+   0.02541544  0.00488759  0.0058651  -0.0058651   0.00757576  0.00782014]]
+actNumber:0,episode:68,step:1
+[['#' '#' '#' '#' '#' 'x' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:68,steps:2,selected_action:3,reward:0,state[[ 0.53861193  0.48680352  0.45063539  0.6001955   0.51906158  0.55034213
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53861193  0.48680352  0.45063539  0.6001955   0.51906158  0.55034213
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56402737  0.49169111  0.45650049  0.5943304   0.52663734  0.55816227
+   0.02541544  0.00488759  0.0058651  -0.0058651   0.00757576  0.00782014]
+ [ 0.56793744  0.48778104  0.46334311  0.60117302  0.53005865  0.5826002
+   0.00391007 -0.00391007  0.00684262  0.00684262  0.00342131  0.02443793]]
+actNumber:0,episode:68,step:2
+[['#' '#' '#' '#' 'x' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:68,steps:3,selected_action:3,reward:0,state[[ 0.53861193  0.48680352  0.45063539  0.6001955   0.51906158  0.55034213
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56402737  0.49169111  0.45650049  0.5943304   0.52663734  0.55816227
+   0.02541544  0.00488759  0.0058651  -0.0058651   0.00757576  0.00782014]
+ [ 0.56793744  0.48778104  0.46334311  0.60117302  0.53005865  0.5826002
+   0.00391007 -0.00391007  0.00684262  0.00684262  0.00342131  0.02443793]
+ [ 0.5943304   0.50146628  0.47898338  0.60312805  0.54447703  0.5884653
+   0.02639296  0.01368524  0.01564027  0.00195503  0.01441838  0.0058651 ]]
+actNumber:0,episode:68,step:3
+[['#' '#' '#' 'x' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:68,steps:4,selected_action:3,reward:0,state[[ 0.56402737  0.49169111  0.45650049  0.5943304   0.52663734  0.55816227
+   0.02541544  0.00488759  0.0058651  -0.0058651   0.00757576  0.00782014]
+ [ 0.56793744  0.48778104  0.46334311  0.60117302  0.53005865  0.5826002
+   0.00391007 -0.00391007  0.00684262  0.00684262  0.00342131  0.02443793]
+ [ 0.5943304   0.50146628  0.47898338  0.60312805  0.54447703  0.5884653
+   0.02639296  0.01368524  0.01564027  0.00195503  0.01441838  0.0058651 ]
+ [ 0.59628543  0.50048876  0.46529814  0.57575758  0.53445748  0.57771261
+   0.00195503 -0.00097752 -0.01368524 -0.02737048 -0.01001955 -0.01075269]]
+actNumber:0,episode:68,step:4
+[['#' '#' 'x' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:68,steps:5,selected_action:3,reward:0,state[[ 0.56793744  0.48778104  0.46334311  0.60117302  0.53005865  0.5826002
+   0.00391007 -0.00391007  0.00684262  0.00684262  0.00342131  0.02443793]
+ [ 0.5943304   0.50146628  0.47898338  0.60312805  0.54447703  0.5884653
+   0.02639296  0.01368524  0.01564027  0.00195503  0.01441838  0.0058651 ]
+ [ 0.59628543  0.50048876  0.46529814  0.57575758  0.53445748  0.57771261
+   0.00195503 -0.00097752 -0.01368524 -0.02737048 -0.01001955 -0.01075269]
+ [ 0.60997067  0.51515152  0.47702835  0.57282502  0.54374389  0.57966764
+   0.01368524  0.01466276  0.0117302  -0.00293255  0.00928641  0.00195503]]
+actNumber:0,episode:68,step:5
+[['#' 'x' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:68,steps:6,selected_action:3,reward:0,state[[ 0.5943304   0.50146628  0.47898338  0.60312805  0.54447703  0.5884653
+   0.02639296  0.01368524  0.01564027  0.00195503  0.01441838  0.0058651 ]
+ [ 0.59628543  0.50048876  0.46529814  0.57575758  0.53445748  0.57771261
+   0.00195503 -0.00097752 -0.01368524 -0.02737048 -0.01001955 -0.01075269]
+ [ 0.60997067  0.51515152  0.47702835  0.57282502  0.54374389  0.57966764
+   0.01368524  0.01466276  0.0117302  -0.00293255  0.00928641  0.00195503]
+ [ 0.59824047  0.51319648  0.47507331  0.56402737  0.53763441  0.58553275
+  -0.0117302  -0.00195503 -0.00195503 -0.00879765 -0.00610948  0.0058651 ]]
+actNumber:0,episode:68,step:6
+[['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:68,steps:7,selected_action:3,reward:-1,state[[ 0.59628543  0.50048876  0.46529814  0.57575758  0.53445748  0.57771261
+   0.00195503 -0.00097752 -0.01368524 -0.02737048 -0.01001955 -0.01075269]
+ [ 0.60997067  0.51515152  0.47702835  0.57282502  0.54374389  0.57966764
+   0.01368524  0.01466276  0.0117302  -0.00293255  0.00928641  0.00195503]
+ [ 0.59824047  0.51319648  0.47507331  0.56402737  0.53763441  0.58553275
+  -0.0117302  -0.00195503 -0.00195503 -0.00879765 -0.00610948  0.0058651 ]
+ [ 0.60410557  0.5200391   0.47605083  0.54936461  0.53739003  0.57575758
+   0.0058651   0.00684262  0.00097752 -0.01466276 -0.00024438 -0.00977517]]
+actNumber:0,episode:68,step:7
+[['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:68,steps:8,total_reward:-1
+---------finish---------
+---------start---------
+episode:69,initialState:[[0.52492669 0.54740958 0.58455523 0.47800586 0.53372434 0.55131965
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52492669 0.54740958 0.58455523 0.47800586 0.53372434 0.55131965
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52492669 0.54740958 0.58455523 0.47800586 0.53372434 0.55131965
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52492669 0.54740958 0.58455523 0.47800586 0.53372434 0.55131965
+  0.         0.         0.         0.         0.         0.        ]]
+episode:69,steps:0,selected_action:3,reward:0,state[[0.52492669 0.54740958 0.58455523 0.47800586 0.53372434 0.55131965
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52492669 0.54740958 0.58455523 0.47800586 0.53372434 0.55131965
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52492669 0.54740958 0.58455523 0.47800586 0.53372434 0.55131965
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52492669 0.54740958 0.58455523 0.47800586 0.53372434 0.55131965
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:69,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:69,steps:1,selected_action:3,reward:0,state[[ 0.52492669  0.54740958  0.58455523  0.47800586  0.53372434  0.55131965
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52492669  0.54740958  0.58455523  0.47800586  0.53372434  0.55131965
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52492669  0.54740958  0.58455523  0.47800586  0.53372434  0.55131965
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5259042   0.56304985  0.58064516  0.47311828  0.53567937  0.56109482
+   0.00097752  0.01564027 -0.00391007 -0.00488758  0.00195503  0.00977517]]
+actNumber:0,episode:69,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:69,steps:2,selected_action:3,reward:0,state[[ 0.52492669  0.54740958  0.58455523  0.47800586  0.53372434  0.55131965
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52492669  0.54740958  0.58455523  0.47800586  0.53372434  0.55131965
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5259042   0.56304985  0.58064516  0.47311828  0.53567937  0.56109482
+   0.00097752  0.01564027 -0.00391007 -0.00488758  0.00195503  0.00977517]
+ [ 0.52785924  0.57673509  0.57478006  0.46725318  0.53665689  0.56695992
+   0.00195504  0.01368524 -0.0058651  -0.0058651   0.00097752  0.0058651 ]]
+actNumber:0,episode:69,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:69,steps:3,selected_action:3,reward:0,state[[ 0.52492669  0.54740958  0.58455523  0.47800586  0.53372434  0.55131965
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5259042   0.56304985  0.58064516  0.47311828  0.53567937  0.56109482
+   0.00097752  0.01564027 -0.00391007 -0.00488758  0.00195503  0.00977517]
+ [ 0.52785924  0.57673509  0.57478006  0.46725318  0.53665689  0.56695992
+   0.00195504  0.01368524 -0.0058651  -0.0058651   0.00097752  0.0058651 ]
+ [ 0.52785924  0.58651026  0.5659824   0.46334311  0.53592375  0.56891496
+   0.          0.00977517 -0.00879765 -0.00391007 -0.00073314  0.00195503]]
+actNumber:0,episode:69,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:69,steps:4,selected_action:3,reward:0,state[[ 0.5259042   0.56304985  0.58064516  0.47311828  0.53567937  0.56109482
+   0.00097752  0.01564027 -0.00391007 -0.00488758  0.00195503  0.00977517]
+ [ 0.52785924  0.57673509  0.57478006  0.46725318  0.53665689  0.56695992
+   0.00195504  0.01368524 -0.0058651  -0.0058651   0.00097752  0.0058651 ]
+ [ 0.52785924  0.58651026  0.5659824   0.46334311  0.53592375  0.56891496
+   0.          0.00977517 -0.00879765 -0.00391007 -0.00073314  0.00195503]
+ [ 0.52785924  0.59237537  0.55620723  0.46138807  0.53445748  0.56891496
+   0.          0.0058651  -0.00977517 -0.00195503 -0.00146628  0.        ]]
+actNumber:0,episode:69,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:69,steps:5,selected_action:3,reward:-1,state[[ 0.52785924  0.57673509  0.57478006  0.46725318  0.53665689  0.56695992
+   0.00195504  0.01368524 -0.0058651  -0.0058651   0.00097752  0.0058651 ]
+ [ 0.52785924  0.58651026  0.5659824   0.46334311  0.53592375  0.56891496
+   0.          0.00977517 -0.00879765 -0.00391007 -0.00073314  0.00195503]
+ [ 0.52785924  0.59237537  0.55620723  0.46138807  0.53445748  0.56891496
+   0.          0.0058651  -0.00977517 -0.00195503 -0.00146628  0.        ]
+ [ 0.52492669  0.59335288  0.5483871   0.45943304  0.53152493  0.56989247
+  -0.00293255  0.00097752 -0.00782014 -0.00195503 -0.00293255  0.00097752]]
+actNumber:0,episode:69,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:69,steps:6,total_reward:-1
+---------finish---------
+---------start---------
+episode:70,initialState:[[0.55718475 0.514174   0.48680352 0.58651026 0.53616813 0.59237537
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.514174   0.48680352 0.58651026 0.53616813 0.59237537
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.514174   0.48680352 0.58651026 0.53616813 0.59237537
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.514174   0.48680352 0.58651026 0.53616813 0.59237537
+  0.         0.         0.         0.         0.         0.        ]]
+episode:70,steps:0,selected_action:3,reward:0,state[[0.55718475 0.514174   0.48680352 0.58651026 0.53616813 0.59237537
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.514174   0.48680352 0.58651026 0.53616813 0.59237537
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.514174   0.48680352 0.58651026 0.53616813 0.59237537
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55718475 0.514174   0.48680352 0.58651026 0.53616813 0.59237537
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:70,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:70,steps:1,selected_action:4,reward:0,state[[ 0.55718475  0.514174    0.48680352  0.58651026  0.53616813  0.59237537
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55718475  0.514174    0.48680352  0.58651026  0.53616813  0.59237537
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55718475  0.514174    0.48680352  0.58651026  0.53616813  0.59237537
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57478006  0.52199414  0.47800586  0.57673509  0.53787879  0.59726295
+   0.01759531  0.00782014 -0.00879765 -0.00977517  0.00171066  0.00488758]]
+actNumber:0,episode:70,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:70,steps:2,selected_action:3,reward:0,state[[ 0.55718475  0.514174    0.48680352  0.58651026  0.53616813  0.59237537
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55718475  0.514174    0.48680352  0.58651026  0.53616813  0.59237537
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57478006  0.52199414  0.47800586  0.57673509  0.53787879  0.59726295
+   0.01759531  0.00782014 -0.00879765 -0.00977517  0.00171066  0.00488758]
+ [ 0.57478006  0.52199414  0.47800586  0.57673509  0.53787879  0.59726295
+   0.          0.          0.          0.          0.          0.        ]]
+actNumber:0,episode:70,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:70,steps:3,selected_action:3,reward:0,state[[ 0.55718475  0.514174    0.48680352  0.58651026  0.53616813  0.59237537
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57478006  0.52199414  0.47800586  0.57673509  0.53787879  0.59726295
+   0.01759531  0.00782014 -0.00879765 -0.00977517  0.00171066  0.00488758]
+ [ 0.57478006  0.52199414  0.47800586  0.57673509  0.53787879  0.59726295
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5884653   0.53567937  0.46823069  0.56695992  0.53983382  0.6001955
+   0.01368524  0.01368524 -0.00977517 -0.00977517  0.00195503  0.00293255]]
+actNumber:0,episode:70,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:70,steps:4,selected_action:3,reward:0,state[[ 0.57478006  0.52199414  0.47800586  0.57673509  0.53787879  0.59726295
+   0.01759531  0.00782014 -0.00879765 -0.00977517  0.00171066  0.00488758]
+ [ 0.57478006  0.52199414  0.47800586  0.57673509  0.53787879  0.59726295
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5884653   0.53567937  0.46823069  0.56695992  0.53983382  0.6001955
+   0.01368524  0.01368524 -0.00977517 -0.00977517  0.00195503  0.00293255]
+ [ 0.6001955   0.55131965  0.46138807  0.5542522   0.54178886  0.59824047
+   0.0117302   0.01564027 -0.00684262 -0.01270772  0.00195503 -0.00195503]]
+actNumber:0,episode:70,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:70,steps:5,selected_action:3,reward:0,state[[ 0.57478006  0.52199414  0.47800586  0.57673509  0.53787879  0.59726295
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5884653   0.53567937  0.46823069  0.56695992  0.53983382  0.6001955
+   0.01368524  0.01368524 -0.00977517 -0.00977517  0.00195503  0.00293255]
+ [ 0.6001955   0.55131965  0.46138807  0.5542522   0.54178886  0.59824047
+   0.0117302   0.01564027 -0.00684262 -0.01270772  0.00195503 -0.00195503]
+ [ 0.60899316  0.56500489  0.46138807  0.53958944  0.54374389  0.59628543
+   0.00879765  0.01368524  0.         -0.01466276  0.00195503 -0.00195503]]
+actNumber:0,episode:70,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:70,steps:6,selected_action:3,reward:0,state[[ 0.5884653   0.53567937  0.46823069  0.56695992  0.53983382  0.6001955
+   0.01368524  0.01368524 -0.00977517 -0.00977517  0.00195503  0.00293255]
+ [ 0.6001955   0.55131965  0.46138807  0.5542522   0.54178886  0.59824047
+   0.0117302   0.01564027 -0.00684262 -0.01270772  0.00195503 -0.00195503]
+ [ 0.60899316  0.56500489  0.46138807  0.53958944  0.54374389  0.59628543
+   0.00879765  0.01368524  0.         -0.01466276  0.00195503 -0.00195503]
+ [ 0.61583578  0.57380254  0.46627566  0.52199414  0.54447703  0.59139785
+   0.00684262  0.00879765  0.00488759 -0.01759531  0.00073314 -0.00488759]]
+actNumber:0,episode:70,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:70,steps:7,selected_action:3,reward:-1,state[[ 0.6001955   0.55131965  0.46138807  0.5542522   0.54178886  0.59824047
+   0.0117302   0.01564027 -0.00684262 -0.01270772  0.00195503 -0.00195503]
+ [ 0.60899316  0.56500489  0.46138807  0.53958944  0.54374389  0.59628543
+   0.00879765  0.01368524  0.         -0.01466276  0.00195503 -0.00195503]
+ [ 0.61583578  0.57380254  0.46627566  0.52199414  0.54447703  0.59139785
+   0.00684262  0.00879765  0.00488759 -0.01759531  0.00073314 -0.00488759]
+ [ 0.61876833  0.57771261  0.47116325  0.51026393  0.54447703  0.58651026
+   0.00293255  0.00391007  0.00488759 -0.0117302   0.         -0.00488759]]
+actNumber:0,episode:70,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:70,steps:8,total_reward:-1
+---------finish---------
+---------start---------
+episode:71,initialState:[[0.60899316 0.62170088 0.52492669 0.51710655 0.56818182 0.63538612
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62170088 0.52492669 0.51710655 0.56818182 0.63538612
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62170088 0.52492669 0.51710655 0.56818182 0.63538612
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62170088 0.52492669 0.51710655 0.56818182 0.63538612
+  0.         0.         0.         0.         0.         0.        ]]
+episode:71,steps:0,selected_action:3,reward:0,state[[0.60899316 0.62170088 0.52492669 0.51710655 0.56818182 0.63538612
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62170088 0.52492669 0.51710655 0.56818182 0.63538612
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62170088 0.52492669 0.51710655 0.56818182 0.63538612
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62170088 0.52492669 0.51710655 0.56818182 0.63538612
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:71,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' 'x' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:71,steps:1,selected_action:3,reward:0,state[[ 0.60899316  0.62170088  0.52492669  0.51710655  0.56818182  0.63538612
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60899316  0.62170088  0.52492669  0.51710655  0.56818182  0.63538612
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60899316  0.62170088  0.52492669  0.51710655  0.56818182  0.63538612
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59824047  0.61681329  0.49560117  0.49853372  0.55229717  0.64125122
+  -0.01075269 -0.00488759 -0.02932551 -0.01857282 -0.01588465  0.0058651 ]]
+actNumber:0,episode:71,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' 'x' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:71,steps:2,selected_action:3,reward:0,state[[ 0.60899316  0.62170088  0.52492669  0.51710655  0.56818182  0.63538612
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60899316  0.62170088  0.52492669  0.51710655  0.56818182  0.63538612
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59824047  0.61681329  0.49560117  0.49853372  0.55229717  0.64125122
+  -0.01075269 -0.00488759 -0.02932551 -0.01857282 -0.01588465  0.0058651 ]
+ [ 0.60508309  0.62365591  0.47898338  0.49560117  0.55083089  0.63636364
+   0.00684262  0.00684262 -0.01661779 -0.00293255 -0.00146628 -0.00488759]]
+actNumber:0,episode:71,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:71,steps:3,selected_action:3,reward:-1,state[[ 0.60899316  0.62170088  0.52492669  0.51710655  0.56818182  0.63538612
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59824047  0.61681329  0.49560117  0.49853372  0.55229717  0.64125122
+  -0.01075269 -0.00488759 -0.02932551 -0.01857282 -0.01588465  0.0058651 ]
+ [ 0.60508309  0.62365591  0.47898338  0.49560117  0.55083089  0.63636364
+   0.00684262  0.00684262 -0.01661779 -0.00293255 -0.00146628 -0.00488759]
+ [ 0.61681329  0.62756598  0.47214076  0.48875855  0.55131965  0.60899316
+   0.0117302   0.00391007 -0.00684262 -0.00684262  0.00048876 -0.02737048]]
+actNumber:0,episode:71,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:71,steps:4,total_reward:-1
+---------finish---------
+---------start---------
+episode:72,initialState:[[0.53176931 0.54643206 0.58162268 0.47311828 0.53323558 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.54643206 0.58162268 0.47311828 0.53323558 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.54643206 0.58162268 0.47311828 0.53323558 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.54643206 0.58162268 0.47311828 0.53323558 0.5542522
+  0.         0.         0.         0.         0.         0.        ]]
+episode:72,steps:0,selected_action:3,reward:0,state[[0.53176931 0.54643206 0.58162268 0.47311828 0.53323558 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.54643206 0.58162268 0.47311828 0.53323558 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.54643206 0.58162268 0.47311828 0.53323558 0.5542522
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.54643206 0.58162268 0.47311828 0.53323558 0.5542522
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:72,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']]
+episode:72,steps:1,selected_action:3,reward:0,state[[ 0.53176931  0.54643206  0.58162268  0.47311828  0.53323558  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53176931  0.54643206  0.58162268  0.47311828  0.53323558  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53176931  0.54643206  0.58162268  0.47311828  0.53323558  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52981427  0.55816227  0.56891496  0.46041056  0.52932551  0.55718475
+  -0.00195503  0.0117302  -0.01270772 -0.01270772 -0.00391007  0.00293255]]
+actNumber:0,episode:72,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']]
+episode:72,steps:2,selected_action:3,reward:0,state[[ 0.53176931  0.54643206  0.58162268  0.47311828  0.53323558  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53176931  0.54643206  0.58162268  0.47311828  0.53323558  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52981427  0.55816227  0.56891496  0.46041056  0.52932551  0.55718475
+  -0.00195503  0.0117302  -0.01270772 -0.01270772 -0.00391007  0.00293255]
+ [ 0.52199414  0.56402737  0.55718475  0.45259042  0.52394917  0.56304985
+  -0.00782014  0.0058651  -0.0117302  -0.00782014 -0.00537634  0.0058651 ]]
+actNumber:0,episode:72,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']]
+episode:72,steps:3,selected_action:3,reward:0,state[[ 0.53176931  0.54643206  0.58162268  0.47311828  0.53323558  0.5542522
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52981427  0.55816227  0.56891496  0.46041056  0.52932551  0.55718475
+  -0.00195503  0.0117302  -0.01270772 -0.01270772 -0.00391007  0.00293255]
+ [ 0.52199414  0.56402737  0.55718475  0.45259042  0.52394917  0.56304985
+  -0.00782014  0.0058651  -0.0117302  -0.00782014 -0.00537634  0.0058651 ]
+ [ 0.51710655  0.57380254  0.55718475  0.45747801  0.52639296  0.57184751
+  -0.00488759  0.00977517  0.          0.00488759  0.00244379  0.00879765]]
+actNumber:0,episode:72,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']]
+episode:72,steps:4,selected_action:3,reward:-1,state[[ 0.52981427  0.55816227  0.56891496  0.46041056  0.52932551  0.55718475
+  -0.00195503  0.0117302  -0.01270772 -0.01270772 -0.00391007  0.00293255]
+ [ 0.52199414  0.56402737  0.55718475  0.45259042  0.52394917  0.56304985
+  -0.00782014  0.0058651  -0.0117302  -0.00782014 -0.00537634  0.0058651 ]
+ [ 0.51710655  0.57380254  0.55718475  0.45747801  0.52639296  0.57184751
+  -0.00488759  0.00977517  0.          0.00488759  0.00244379  0.00879765]
+ [ 0.52297165  0.58553275  0.56500489  0.46627566  0.53494624  0.57966764
+   0.0058651   0.0117302   0.00782014  0.00879765  0.00855328  0.00782014]]
+actNumber:0,episode:72,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']]
+episode:72,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:73,initialState:[[0.60312805 0.5826002  0.45747801 0.50928641 0.53812317 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60312805 0.5826002  0.45747801 0.50928641 0.53812317 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60312805 0.5826002  0.45747801 0.50928641 0.53812317 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60312805 0.5826002  0.45747801 0.50928641 0.53812317 0.60508309
+  0.         0.         0.         0.         0.         0.        ]]
+episode:73,steps:0,selected_action:3,reward:0,state[[0.60312805 0.5826002  0.45747801 0.50928641 0.53812317 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60312805 0.5826002  0.45747801 0.50928641 0.53812317 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60312805 0.5826002  0.45747801 0.50928641 0.53812317 0.60508309
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60312805 0.5826002  0.45747801 0.50928641 0.53812317 0.60508309
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:73,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:73,steps:1,selected_action:3,reward:-1,state[[ 0.60312805  0.5826002   0.45747801  0.50928641  0.53812317  0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60312805  0.5826002   0.45747801  0.50928641  0.53812317  0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60312805  0.5826002   0.45747801  0.50928641  0.53812317  0.60508309
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60410557  0.58455523  0.46138807  0.49071359  0.53519062  0.59726295
+   0.00097752  0.00195503  0.00391007 -0.01857283 -0.00293255 -0.00782014]]
+actNumber:0,episode:73,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:73,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:74,initialState:[[0.58944281 0.60997067 0.57380254 0.56304985 0.58406647 0.65200391
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58944281 0.60997067 0.57380254 0.56304985 0.58406647 0.65200391
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58944281 0.60997067 0.57380254 0.56304985 0.58406647 0.65200391
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58944281 0.60997067 0.57380254 0.56304985 0.58406647 0.65200391
+  0.         0.         0.         0.         0.         0.        ]]
+episode:74,steps:0,selected_action:3,reward:0,state[[0.58944281 0.60997067 0.57380254 0.56304985 0.58406647 0.65200391
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58944281 0.60997067 0.57380254 0.56304985 0.58406647 0.65200391
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58944281 0.60997067 0.57380254 0.56304985 0.58406647 0.65200391
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58944281 0.60997067 0.57380254 0.56304985 0.58406647 0.65200391
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:74,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:74,steps:1,selected_action:3,reward:0,state[[ 0.58944281  0.60997067  0.57380254  0.56304985  0.58406647  0.65200391
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58944281  0.60997067  0.57380254  0.56304985  0.58406647  0.65200391
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58944281  0.60997067  0.57380254  0.56304985  0.58406647  0.65200391
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5943304   0.61779081  0.5659824   0.55229717  0.5826002   0.65786901
+   0.00488759  0.00782014 -0.00782014 -0.01075269 -0.00146627  0.0058651 ]]
+actNumber:0,episode:74,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:74,steps:2,selected_action:3,reward:0,state[[ 0.58944281  0.60997067  0.57380254  0.56304985  0.58406647  0.65200391
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58944281  0.60997067  0.57380254  0.56304985  0.58406647  0.65200391
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5943304   0.61779081  0.5659824   0.55229717  0.5826002   0.65786901
+   0.00488759  0.00782014 -0.00782014 -0.01075269 -0.00146627  0.0058651 ]
+ [ 0.61681329  0.63734115  0.55522972  0.53372434  0.58577713  0.65004888
+   0.02248289  0.01955034 -0.01075269 -0.01857283  0.00317693 -0.00782014]]
+actNumber:0,episode:74,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:74,steps:3,selected_action:3,reward:0,state[[ 0.58944281  0.60997067  0.57380254  0.56304985  0.58406647  0.65200391
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5943304   0.61779081  0.5659824   0.55229717  0.5826002   0.65786901
+   0.00488759  0.00782014 -0.00782014 -0.01075269 -0.00146627  0.0058651 ]
+ [ 0.61681329  0.63734115  0.55522972  0.53372434  0.58577713  0.65004888
+   0.02248289  0.01955034 -0.01075269 -0.01857283  0.00317693 -0.00782014]
+ [ 0.61388074  0.63636364  0.52981427  0.51319648  0.57331378  0.64516129
+  -0.00293255 -0.00097752 -0.02541545 -0.02052786 -0.01246334 -0.00488759]]
+actNumber:0,episode:74,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:74,steps:4,selected_action:2,reward:0,state[[ 0.5943304   0.61779081  0.5659824   0.55229717  0.5826002   0.65786901
+   0.00488759  0.00782014 -0.00782014 -0.01075269 -0.00146627  0.0058651 ]
+ [ 0.61681329  0.63734115  0.55522972  0.53372434  0.58577713  0.65004888
+   0.02248289  0.01955034 -0.01075269 -0.01857283  0.00317693 -0.00782014]
+ [ 0.61388074  0.63636364  0.52981427  0.51319648  0.57331378  0.64516129
+  -0.00293255 -0.00097752 -0.02541545 -0.02052786 -0.01246334 -0.00488759]
+ [ 0.60997067  0.63734115  0.51515152  0.51221896  0.56867058  0.64613881
+  -0.00391007  0.00097752 -0.01466276 -0.00097752 -0.00464321  0.00097752]]
+actNumber:0,episode:74,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '→' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:74,steps:5,selected_action:3,reward:0,state[[ 0.61681329  0.63734115  0.55522972  0.53372434  0.58577713  0.65004888
+   0.02248289  0.01955034 -0.01075269 -0.01857283  0.00317693 -0.00782014]
+ [ 0.61388074  0.63636364  0.52981427  0.51319648  0.57331378  0.64516129
+  -0.00293255 -0.00097752 -0.02541545 -0.02052786 -0.01246334 -0.00488759]
+ [ 0.60997067  0.63734115  0.51515152  0.51221896  0.56867058  0.64613881
+  -0.00391007  0.00097752 -0.01466276 -0.00097752 -0.00464321  0.00097752]
+ [ 0.61388074  0.63636364  0.52981427  0.51319648  0.57331378  0.64516129
+   0.00391007 -0.00097752  0.01466276  0.00097752  0.00464321 -0.00097752]]
+actNumber:0,episode:74,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:74,steps:6,selected_action:3,reward:0,state[[ 0.61388074  0.63636364  0.52981427  0.51319648  0.57331378  0.64516129
+  -0.00293255 -0.00097752 -0.02541545 -0.02052786 -0.01246334 -0.00488759]
+ [ 0.60997067  0.63734115  0.51515152  0.51221896  0.56867058  0.64613881
+  -0.00391007  0.00097752 -0.01466276 -0.00097752 -0.00464321  0.00097752]
+ [ 0.61388074  0.63636364  0.52981427  0.51319648  0.57331378  0.64516129
+   0.00391007 -0.00097752  0.01466276  0.00097752  0.00464321 -0.00097752]
+ [ 0.60997067  0.63734115  0.51515152  0.51221896  0.56867058  0.64613881
+  -0.00391007  0.00097752 -0.01466276 -0.00097752 -0.00464321  0.00097752]]
+actNumber:0,episode:74,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:74,steps:7,selected_action:3,reward:-1,state[[ 0.60997067  0.63734115  0.51515152  0.51221896  0.56867058  0.64613881
+  -0.00391007  0.00097752 -0.01466276 -0.00097752 -0.00464321  0.00097752]
+ [ 0.61388074  0.63636364  0.52981427  0.51319648  0.57331378  0.64516129
+   0.00391007 -0.00097752  0.01466276  0.00097752  0.00464321 -0.00097752]
+ [ 0.60997067  0.63734115  0.51515152  0.51221896  0.56867058  0.64613881
+  -0.00391007  0.00097752 -0.01466276 -0.00097752 -0.00464321  0.00097752]
+ [ 0.62658846  0.65004888  0.51808407  0.51808407  0.57820137  0.63147605
+   0.01661779  0.01270772  0.00293255  0.0058651   0.00953079 -0.01466276]]
+actNumber:0,episode:74,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:74,steps:8,total_reward:-1
+---------finish---------
+---------start---------
+episode:75,initialState:[[0.59139785 0.50928641 0.44379277 0.58455523 0.53225806 0.56207234
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59139785 0.50928641 0.44379277 0.58455523 0.53225806 0.56207234
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59139785 0.50928641 0.44379277 0.58455523 0.53225806 0.56207234
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59139785 0.50928641 0.44379277 0.58455523 0.53225806 0.56207234
+  0.         0.         0.         0.         0.         0.        ]]
+episode:75,steps:0,selected_action:3,reward:0,state[[0.59139785 0.50928641 0.44379277 0.58455523 0.53225806 0.56207234
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59139785 0.50928641 0.44379277 0.58455523 0.53225806 0.56207234
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59139785 0.50928641 0.44379277 0.58455523 0.53225806 0.56207234
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59139785 0.50928641 0.44379277 0.58455523 0.53225806 0.56207234
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:75,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:75,steps:1,selected_action:3,reward:0,state[[ 0.59139785  0.50928641  0.44379277  0.58455523  0.53225806  0.56207234
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59139785  0.50928641  0.44379277  0.58455523  0.53225806  0.56207234
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59139785  0.50928641  0.44379277  0.58455523  0.53225806  0.56207234
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5826002   0.49560117  0.43499511  0.56989247  0.52077224  0.56989247
+  -0.00879765 -0.01368524 -0.00879765 -0.01466276 -0.01148583  0.00782014]]
+actNumber:0,episode:75,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:75,steps:2,selected_action:3,reward:0,state[[ 0.59139785  0.50928641  0.44379277  0.58455523  0.53225806  0.56207234
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59139785  0.50928641  0.44379277  0.58455523  0.53225806  0.56207234
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5826002   0.49560117  0.43499511  0.56989247  0.52077224  0.56989247
+  -0.00879765 -0.01368524 -0.00879765 -0.01466276 -0.01148583  0.00782014]
+ [ 0.60215054  0.51221896  0.45552297  0.57966764  0.53739003  0.5826002
+   0.01955034  0.01661779  0.02052786  0.00977517  0.01661779  0.01270772]]
+actNumber:0,episode:75,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:75,steps:3,selected_action:3,reward:0,state[[ 0.59139785  0.50928641  0.44379277  0.58455523  0.53225806  0.56207234
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5826002   0.49560117  0.43499511  0.56989247  0.52077224  0.56989247
+  -0.00879765 -0.01368524 -0.00879765 -0.01466276 -0.01148583  0.00782014]
+ [ 0.60215054  0.51221896  0.45552297  0.57966764  0.53739003  0.5826002
+   0.01955034  0.01661779  0.02052786  0.00977517  0.01661779  0.01270772]
+ [ 0.60899316  0.51612903  0.44965787  0.55034213  0.53128055  0.56500489
+   0.00684262  0.00391007 -0.0058651  -0.02932551 -0.00610948 -0.01759531]]
+actNumber:0,episode:75,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:75,steps:4,selected_action:3,reward:-1,state[[ 0.5826002   0.49560117  0.43499511  0.56989247  0.52077224  0.56989247
+  -0.00879765 -0.01368524 -0.00879765 -0.01466276 -0.01148583  0.00782014]
+ [ 0.60215054  0.51221896  0.45552297  0.57966764  0.53739003  0.5826002
+   0.01955034  0.01661779  0.02052786  0.00977517  0.01661779  0.01270772]
+ [ 0.60899316  0.51612903  0.44965787  0.55034213  0.53128055  0.56500489
+   0.00684262  0.00391007 -0.0058651  -0.02932551 -0.00610948 -0.01759531]
+ [ 0.59824047  0.514174    0.4516129   0.5483871   0.52810362  0.57380254
+  -0.01075269 -0.00195503  0.00195503 -0.00195503 -0.00317693  0.00879765]]
+actNumber:0,episode:75,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:75,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:76,initialState:[[0.59335288 0.56500489 0.46138807 0.54447703 0.54105572 0.60410557
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59335288 0.56500489 0.46138807 0.54447703 0.54105572 0.60410557
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59335288 0.56500489 0.46138807 0.54447703 0.54105572 0.60410557
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59335288 0.56500489 0.46138807 0.54447703 0.54105572 0.60410557
+  0.         0.         0.         0.         0.         0.        ]]
+episode:76,steps:0,selected_action:3,reward:0,state[[0.59335288 0.56500489 0.46138807 0.54447703 0.54105572 0.60410557
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59335288 0.56500489 0.46138807 0.54447703 0.54105572 0.60410557
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59335288 0.56500489 0.46138807 0.54447703 0.54105572 0.60410557
+  0.         0.         0.         0.         0.         0.        ]
+ [0.59335288 0.56500489 0.46138807 0.54447703 0.54105572 0.60410557
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:76,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:76,steps:1,selected_action:3,reward:0,state[[ 0.59335288  0.56500489  0.46138807  0.54447703  0.54105572  0.60410557
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59335288  0.56500489  0.46138807  0.54447703  0.54105572  0.60410557
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59335288  0.56500489  0.46138807  0.54447703  0.54105572  0.60410557
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60508309  0.57771261  0.45063539  0.52394917  0.53934506  0.59824047
+   0.0117302   0.01270772 -0.01075269 -0.02052786 -0.00171065 -0.0058651 ]]
+actNumber:0,episode:76,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:76,steps:2,selected_action:3,reward:0,state[[ 0.59335288  0.56500489  0.46138807  0.54447703  0.54105572  0.60410557
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.59335288  0.56500489  0.46138807  0.54447703  0.54105572  0.60410557
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60508309  0.57771261  0.45063539  0.52394917  0.53934506  0.59824047
+   0.0117302   0.01270772 -0.01075269 -0.02052786 -0.00171065 -0.0058651 ]
+ [ 0.61290323  0.58651026  0.45259042  0.50146628  0.53836755  0.59139785
+   0.00782014  0.00879765  0.00195503 -0.02248289 -0.00097752 -0.00684262]]
+actNumber:0,episode:76,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:76,steps:3,selected_action:3,reward:-1,state[[ 0.59335288  0.56500489  0.46138807  0.54447703  0.54105572  0.60410557
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60508309  0.57771261  0.45063539  0.52394917  0.53934506  0.59824047
+   0.0117302   0.01270772 -0.01075269 -0.02052786 -0.00171065 -0.0058651 ]
+ [ 0.61290323  0.58651026  0.45259042  0.50146628  0.53836755  0.59139785
+   0.00782014  0.00879765  0.00195503 -0.02248289 -0.00097752 -0.00684262]
+ [ 0.61876833  0.59237537  0.45845552  0.48875855  0.53958944  0.58651026
+   0.0058651   0.0058651   0.0058651  -0.01270772  0.0012219  -0.00488759]]
+actNumber:0,episode:76,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:76,steps:4,total_reward:-1
+---------finish---------
+---------start---------
+episode:77,initialState:[[0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]]
+episode:77,steps:0,selected_action:3,reward:0,state[[0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:77,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' 'o' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:77,steps:1,selected_action:3,reward:0,state[[0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.54643206 0.52492669 0.6226784  0.56989247 0.63929619
+  0.         0.         0.         0.         0.         0.        ]
+ [0.61388074 0.56695992 0.53079179 0.62463343 0.58406647 0.64711633
+  0.028348   0.02052786 0.0058651  0.00195503 0.014174   0.00782014]]
+actNumber:0,episode:77,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' 'o' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:77,steps:2,selected_action:3,reward:0,state[[ 0.58553275  0.54643206  0.52492669  0.6226784   0.56989247  0.63929619
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58553275  0.54643206  0.52492669  0.6226784   0.56989247  0.63929619
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61388074  0.56695992  0.53079179  0.62463343  0.58406647  0.64711633
+   0.028348    0.02052786  0.0058651   0.00195503  0.014174    0.00782014]
+ [ 0.61681329  0.56402737  0.51026393  0.6001955   0.57282502  0.63245357
+   0.00293255 -0.00293255 -0.02052786 -0.02443793 -0.01124145 -0.01466276]]
+actNumber:0,episode:77,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' 'o' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:77,steps:3,selected_action:3,reward:0,state[[ 0.58553275  0.54643206  0.52492669  0.6226784   0.56989247  0.63929619
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61388074  0.56695992  0.53079179  0.62463343  0.58406647  0.64711633
+   0.028348    0.02052786  0.0058651   0.00195503  0.014174    0.00782014]
+ [ 0.61681329  0.56402737  0.51026393  0.6001955   0.57282502  0.63245357
+   0.00293255 -0.00293255 -0.02052786 -0.02443793 -0.01124145 -0.01466276]
+ [ 0.62952102  0.57771261  0.51319648  0.5943304   0.57869013  0.63245357
+   0.01270772  0.01368524  0.00293255 -0.0058651   0.0058651   0.        ]]
+actNumber:0,episode:77,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' 'o' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:77,steps:4,selected_action:3,reward:0,state[[ 0.61388074  0.56695992  0.53079179  0.62463343  0.58406647  0.64711633
+   0.028348    0.02052786  0.0058651   0.00195503  0.014174    0.00782014]
+ [ 0.61681329  0.56402737  0.51026393  0.6001955   0.57282502  0.63245357
+   0.00293255 -0.00293255 -0.02052786 -0.02443793 -0.01124145 -0.01466276]
+ [ 0.62952102  0.57771261  0.51319648  0.5943304   0.57869013  0.63245357
+   0.01270772  0.01368524  0.00293255 -0.0058651   0.0058651   0.        ]
+ [ 0.62756598  0.58357771  0.51710655  0.59335288  0.58040078  0.64320626
+  -0.00195503  0.0058651   0.00391007 -0.00097752  0.00171066  0.01075269]]
+actNumber:0,episode:77,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' 'o' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:77,steps:5,selected_action:3,reward:0,state[[ 0.61681329  0.56402737  0.51026393  0.6001955   0.57282502  0.63245357
+   0.00293255 -0.00293255 -0.02052786 -0.02443793 -0.01124145 -0.01466276]
+ [ 0.62952102  0.57771261  0.51319648  0.5943304   0.57869013  0.63245357
+   0.01270772  0.01368524  0.00293255 -0.0058651   0.0058651   0.        ]
+ [ 0.62756598  0.58357771  0.51710655  0.59335288  0.58040078  0.64320626
+  -0.00195503  0.0058651   0.00391007 -0.00097752  0.00171066  0.01075269]
+ [ 0.64418377  0.59530792  0.52297165  0.58064516  0.58577713  0.62756598
+   0.01661779  0.0117302   0.0058651  -0.01270772  0.00537634 -0.01564027]]
+actNumber:0,episode:77,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' 'o' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:77,steps:6,selected_action:3,reward:-1,state[[ 0.62952102  0.57771261  0.51319648  0.5943304   0.57869013  0.63245357
+   0.01270772  0.01368524  0.00293255 -0.0058651   0.0058651   0.        ]
+ [ 0.62756598  0.58357771  0.51710655  0.59335288  0.58040078  0.64320626
+  -0.00195503  0.0058651   0.00391007 -0.00097752  0.00171066  0.01075269]
+ [ 0.64418377  0.59530792  0.52297165  0.58064516  0.58577713  0.62756598
+   0.01661779  0.0117302   0.0058651  -0.01270772  0.00537634 -0.01564027]
+ [ 0.64711633  0.6001955   0.52688172  0.57282502  0.58675464  0.62365591
+   0.00293255  0.00488758  0.00391007 -0.00782014  0.00097752 -0.00391007]]
+actNumber:0,episode:77,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' 'o' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:77,steps:7,total_reward:-1
+---------finish---------
+---------start---------
+episode:78,initialState:[[0.55522972 0.52394917 0.54349951 0.59921799 0.5554741  0.62952102
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55522972 0.52394917 0.54349951 0.59921799 0.5554741  0.62952102
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55522972 0.52394917 0.54349951 0.59921799 0.5554741  0.62952102
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55522972 0.52394917 0.54349951 0.59921799 0.5554741  0.62952102
+  0.         0.         0.         0.         0.         0.        ]]
+episode:78,steps:0,selected_action:3,reward:0,state[[0.55522972 0.52394917 0.54349951 0.59921799 0.5554741  0.62952102
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55522972 0.52394917 0.54349951 0.59921799 0.5554741  0.62952102
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55522972 0.52394917 0.54349951 0.59921799 0.5554741  0.62952102
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55522972 0.52394917 0.54349951 0.59921799 0.5554741  0.62952102
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:78,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'x' '←']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:78,steps:1,selected_action:3,reward:0,state[[ 0.55522972  0.52394917  0.54349951  0.59921799  0.5554741   0.62952102
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55522972  0.52394917  0.54349951  0.59921799  0.5554741   0.62952102
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55522972  0.52394917  0.54349951  0.59921799  0.5554741   0.62952102
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57673509  0.54936461  0.53176931  0.58553275  0.56085044  0.62756598
+   0.02150538  0.02541545 -0.0117302  -0.01368524  0.00537634 -0.00195503]]
+actNumber:0,episode:78,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '←']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:78,steps:2,selected_action:3,reward:0,state[[ 0.55522972  0.52394917  0.54349951  0.59921799  0.5554741   0.62952102
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55522972  0.52394917  0.54349951  0.59921799  0.5554741   0.62952102
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57673509  0.54936461  0.53176931  0.58553275  0.56085044  0.62756598
+   0.02150538  0.02541545 -0.0117302  -0.01368524  0.00537634 -0.00195503]
+ [ 0.59139785  0.57575758  0.52785924  0.58944281  0.57111437  0.64711633
+   0.01466276  0.02639296 -0.00391007  0.00391007  0.01026393  0.01955034]]
+actNumber:0,episode:78,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '←']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:78,steps:3,selected_action:3,reward:0,state[[ 0.55522972  0.52394917  0.54349951  0.59921799  0.5554741   0.62952102
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57673509  0.54936461  0.53176931  0.58553275  0.56085044  0.62756598
+   0.02150538  0.02541545 -0.0117302  -0.01368524  0.00537634 -0.00195503]
+ [ 0.59139785  0.57575758  0.52785924  0.58944281  0.57111437  0.64711633
+   0.01466276  0.02639296 -0.00391007  0.00391007  0.01026393  0.01955034]
+ [ 0.61192571  0.59530792  0.514174    0.57086999  0.5730694   0.6344086
+   0.02052786  0.01955034 -0.01368524 -0.01857282  0.00195503 -0.01270772]]
+actNumber:0,episode:78,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '←']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:78,steps:4,selected_action:3,reward:0,state[[ 0.57673509  0.54936461  0.53176931  0.58553275  0.56085044  0.62756598
+   0.02150538  0.02541545 -0.0117302  -0.01368524  0.00537634 -0.00195503]
+ [ 0.59139785  0.57575758  0.52785924  0.58944281  0.57111437  0.64711633
+   0.01466276  0.02639296 -0.00391007  0.00391007  0.01026393  0.01955034]
+ [ 0.61192571  0.59530792  0.514174    0.57086999  0.5730694   0.6344086
+   0.02052786  0.01955034 -0.01368524 -0.01857282  0.00195503 -0.01270772]
+ [ 0.62072336  0.60801564  0.49951124  0.55620723  0.57111437  0.63734115
+   0.00879765  0.01270772 -0.01466276 -0.01466276 -0.00195503  0.00293255]]
+actNumber:0,episode:78,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:78,steps:5,selected_action:3,reward:0,state[[ 0.59139785  0.57575758  0.52785924  0.58944281  0.57111437  0.64711633
+   0.01466276  0.02639296 -0.00391007  0.00391007  0.01026393  0.01955034]
+ [ 0.61192571  0.59530792  0.514174    0.57086999  0.5730694   0.6344086
+   0.02052786  0.01955034 -0.01368524 -0.01857282  0.00195503 -0.01270772]
+ [ 0.62072336  0.60801564  0.49951124  0.55620723  0.57111437  0.63734115
+   0.00879765  0.01270772 -0.01466276 -0.01466276 -0.00195503  0.00293255]
+ [ 0.60703812  0.6001955   0.47605083  0.52394917  0.55180841  0.63147605
+  -0.01368524 -0.00782014 -0.02346041 -0.03225807 -0.01930596 -0.0058651 ]]
+actNumber:0,episode:78,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:78,steps:6,selected_action:3,reward:0,state[[ 0.61192571  0.59530792  0.514174    0.57086999  0.5730694   0.6344086
+   0.02052786  0.01955034 -0.01368524 -0.01857282  0.00195503 -0.01270772]
+ [ 0.62072336  0.60801564  0.49951124  0.55620723  0.57111437  0.63734115
+   0.00879765  0.01270772 -0.01466276 -0.01466276 -0.00195503  0.00293255]
+ [ 0.60703812  0.6001955   0.47605083  0.52394917  0.55180841  0.63147605
+  -0.01368524 -0.00782014 -0.02346041 -0.03225807 -0.01930596 -0.0058651 ]
+ [ 0.62756598  0.62072336  0.49266862  0.51515152  0.56402737  0.62756598
+   0.02052786  0.02052786  0.01661779 -0.00879765  0.01221896 -0.00391007]]
+actNumber:0,episode:78,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:78,steps:7,selected_action:3,reward:-1,state[[ 0.62072336  0.60801564  0.49951124  0.55620723  0.57111437  0.63734115
+   0.00879765  0.01270772 -0.01466276 -0.01466276 -0.00195503  0.00293255]
+ [ 0.60703812  0.6001955   0.47605083  0.52394917  0.55180841  0.63147605
+  -0.01368524 -0.00782014 -0.02346041 -0.03225807 -0.01930596 -0.0058651 ]
+ [ 0.62756598  0.62072336  0.49266862  0.51515152  0.56402737  0.62756598
+   0.02052786  0.02052786  0.01661779 -0.00879765  0.01221896 -0.00391007]
+ [ 0.63049853  0.6226784   0.49462366  0.50146628  0.56231672  0.61779081
+   0.00293255  0.00195503  0.00195503 -0.01368524 -0.00171065 -0.00977517]]
+actNumber:0,episode:78,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '←' '←']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:78,steps:8,total_reward:-1
+---------finish---------
+---------start---------
+episode:79,initialState:[[0.51906158 0.58064516 0.58651026 0.4799609  0.54154448 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51906158 0.58064516 0.58651026 0.4799609  0.54154448 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51906158 0.58064516 0.58651026 0.4799609  0.54154448 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51906158 0.58064516 0.58651026 0.4799609  0.54154448 0.5826002
+  0.         0.         0.         0.         0.         0.        ]]
+episode:79,steps:0,selected_action:3,reward:0,state[[0.51906158 0.58064516 0.58651026 0.4799609  0.54154448 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51906158 0.58064516 0.58651026 0.4799609  0.54154448 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51906158 0.58064516 0.58651026 0.4799609  0.54154448 0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51906158 0.58064516 0.58651026 0.4799609  0.54154448 0.5826002
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:79,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:79,steps:1,selected_action:3,reward:0,state[[ 0.51906158  0.58064516  0.58651026  0.4799609   0.54154448  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51906158  0.58064516  0.58651026  0.4799609   0.54154448  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51906158  0.58064516  0.58651026  0.4799609   0.54154448  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52297165  0.59237537  0.57184751  0.46920821  0.53910068  0.58357771
+   0.00391007  0.01173021 -0.01466276 -0.01075269 -0.00244379  0.00097752]]
+actNumber:0,episode:79,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:79,steps:2,selected_action:3,reward:0,state[[ 0.51906158  0.58064516  0.58651026  0.4799609   0.54154448  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51906158  0.58064516  0.58651026  0.4799609   0.54154448  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52297165  0.59237537  0.57184751  0.46920821  0.53910068  0.58357771
+   0.00391007  0.01173021 -0.01466276 -0.01075269 -0.00244379  0.00097752]
+ [ 0.52492669  0.59726295  0.55620723  0.46138807  0.53494624  0.58162268
+   0.00195503  0.00488758 -0.01564027 -0.00782014 -0.00415445 -0.00195504]]
+actNumber:0,episode:79,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:79,steps:3,selected_action:3,reward:0,state[[ 0.51906158  0.58064516  0.58651026  0.4799609   0.54154448  0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52297165  0.59237537  0.57184751  0.46920821  0.53910068  0.58357771
+   0.00391007  0.01173021 -0.01466276 -0.01075269 -0.00244379  0.00097752]
+ [ 0.52492669  0.59726295  0.55620723  0.46138807  0.53494624  0.58162268
+   0.00195503  0.00488758 -0.01564027 -0.00782014 -0.00415445 -0.00195504]
+ [ 0.52688172  0.59921799  0.53958944  0.45943304  0.53128055  0.57966764
+   0.00195503  0.00195503 -0.01661779 -0.00195503 -0.00366569 -0.00195503]]
+actNumber:0,episode:79,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:79,steps:4,selected_action:3,reward:-1,state[[ 0.52297165  0.59237537  0.57184751  0.46920821  0.53910068  0.58357771
+   0.00391007  0.01173021 -0.01466276 -0.01075269 -0.00244379  0.00097752]
+ [ 0.52492669  0.59726295  0.55620723  0.46138807  0.53494624  0.58162268
+   0.00195503  0.00488758 -0.01564027 -0.00782014 -0.00415445 -0.00195504]
+ [ 0.52688172  0.59921799  0.53958944  0.45943304  0.53128055  0.57966764
+   0.00195503  0.00195503 -0.01661779 -0.00195503 -0.00366569 -0.00195503]
+ [ 0.52394917  0.59921799  0.53372434  0.46236559  0.52981427  0.5826002
+  -0.00293255  0.         -0.0058651   0.00293255 -0.00146628  0.00293255]]
+actNumber:0,episode:79,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:79,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:80,initialState:[[0.58553275 0.61388074 0.4516129  0.47116325 0.53054741 0.60703812
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61388074 0.4516129  0.47116325 0.53054741 0.60703812
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61388074 0.4516129  0.47116325 0.53054741 0.60703812
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61388074 0.4516129  0.47116325 0.53054741 0.60703812
+  0.         0.         0.         0.         0.         0.        ]]
+episode:80,steps:0,selected_action:3,reward:-1,state[[0.58553275 0.61388074 0.4516129  0.47116325 0.53054741 0.60703812
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61388074 0.4516129  0.47116325 0.53054741 0.60703812
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61388074 0.4516129  0.47116325 0.53054741 0.60703812
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61388074 0.4516129  0.47116325 0.53054741 0.60703812
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:80,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:80,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:81,initialState:[[0.58162268 0.62756598 0.48289345 0.49755621 0.54740958 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.62756598 0.48289345 0.49755621 0.54740958 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.62756598 0.48289345 0.49755621 0.54740958 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.62756598 0.48289345 0.49755621 0.54740958 0.62072336
+  0.         0.         0.         0.         0.         0.        ]]
+episode:81,steps:0,selected_action:3,reward:-1,state[[0.58162268 0.62756598 0.48289345 0.49755621 0.54740958 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.62756598 0.48289345 0.49755621 0.54740958 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.62756598 0.48289345 0.49755621 0.54740958 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.62756598 0.48289345 0.49755621 0.54740958 0.62072336
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:81,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:81,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:82,initialState:[[0.53176931 0.60117302 0.57673509 0.50244379 0.5530303  0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.60117302 0.57673509 0.50244379 0.5530303  0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.60117302 0.57673509 0.50244379 0.5530303  0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.60117302 0.57673509 0.50244379 0.5530303  0.59530792
+  0.         0.         0.         0.         0.         0.        ]]
+episode:82,steps:0,selected_action:3,reward:0,state[[0.53176931 0.60117302 0.57673509 0.50244379 0.5530303  0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.60117302 0.57673509 0.50244379 0.5530303  0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.60117302 0.57673509 0.50244379 0.5530303  0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53176931 0.60117302 0.57673509 0.50244379 0.5530303  0.59530792
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:82,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:82,steps:1,selected_action:3,reward:0,state[[ 0.53176931  0.60117302  0.57673509  0.50244379  0.5530303   0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53176931  0.60117302  0.57673509  0.50244379  0.5530303   0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53176931  0.60117302  0.57673509  0.50244379  0.5530303   0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54447703  0.60997067  0.56304985  0.48875855  0.55156403  0.60312805
+   0.01270772  0.00879765 -0.01368524 -0.01368524 -0.00146628  0.00782014]]
+actNumber:0,episode:82,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:82,steps:2,selected_action:3,reward:0,state[[ 0.53176931  0.60117302  0.57673509  0.50244379  0.5530303   0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53176931  0.60117302  0.57673509  0.50244379  0.5530303   0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54447703  0.60997067  0.56304985  0.48875855  0.55156403  0.60312805
+   0.01270772  0.00879765 -0.01368524 -0.01368524 -0.00146628  0.00782014]
+ [ 0.54936461  0.60997067  0.53763441  0.4740958   0.54276637  0.6001955
+   0.00488759  0.         -0.02541544 -0.01466276 -0.00879765 -0.00293255]]
+actNumber:0,episode:82,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:82,steps:3,selected_action:3,reward:0,state[[ 0.53176931  0.60117302  0.57673509  0.50244379  0.5530303   0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54447703  0.60997067  0.56304985  0.48875855  0.55156403  0.60312805
+   0.01270772  0.00879765 -0.01368524 -0.01368524 -0.00146628  0.00782014]
+ [ 0.54936461  0.60997067  0.53763441  0.4740958   0.54276637  0.6001955
+   0.00488759  0.         -0.02541544 -0.01466276 -0.00879765 -0.00293255]
+ [ 0.55522972  0.60899316  0.50537634  0.46627566  0.53396872  0.58651026
+   0.0058651  -0.00097752 -0.03225807 -0.00782014 -0.00879765 -0.01368524]]
+actNumber:0,episode:82,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:82,steps:4,selected_action:3,reward:-1,state[[ 0.54447703  0.60997067  0.56304985  0.48875855  0.55156403  0.60312805
+   0.01270772  0.00879765 -0.01368524 -0.01368524 -0.00146628  0.00782014]
+ [ 0.54936461  0.60997067  0.53763441  0.4740958   0.54276637  0.6001955
+   0.00488759  0.         -0.02541544 -0.01466276 -0.00879765 -0.00293255]
+ [ 0.55522972  0.60899316  0.50537634  0.46627566  0.53396872  0.58651026
+   0.0058651  -0.00097752 -0.03225807 -0.00782014 -0.00879765 -0.01368524]
+ [ 0.56695992  0.61485826  0.49266862  0.46529814  0.53494624  0.57575758
+   0.0117302   0.0058651  -0.01270772 -0.00097752  0.00097752 -0.01075269]]
+actNumber:0,episode:82,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:82,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:83,initialState:[[0.51515152 0.54740958 0.57184751 0.46138807 0.52394917 0.56989247
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51515152 0.54740958 0.57184751 0.46138807 0.52394917 0.56989247
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51515152 0.54740958 0.57184751 0.46138807 0.52394917 0.56989247
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51515152 0.54740958 0.57184751 0.46138807 0.52394917 0.56989247
+  0.         0.         0.         0.         0.         0.        ]]
+episode:83,steps:0,selected_action:3,reward:0,state[[0.51515152 0.54740958 0.57184751 0.46138807 0.52394917 0.56989247
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51515152 0.54740958 0.57184751 0.46138807 0.52394917 0.56989247
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51515152 0.54740958 0.57184751 0.46138807 0.52394917 0.56989247
+  0.         0.         0.         0.         0.         0.        ]
+ [0.51515152 0.54740958 0.57184751 0.46138807 0.52394917 0.56989247
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:83,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '#' '#' '#' '#']]
+episode:83,steps:1,selected_action:3,reward:0,state[[ 0.51515152  0.54740958  0.57184751  0.46138807  0.52394917  0.56989247
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51515152  0.54740958  0.57184751  0.46138807  0.52394917  0.56989247
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51515152  0.54740958  0.57184751  0.46138807  0.52394917  0.56989247
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51612903  0.55913978  0.56500489  0.45552297  0.52394917  0.57184751
+   0.00097752  0.0117302  -0.00684262 -0.0058651   0.          0.00195503]]
+actNumber:0,episode:83,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '#' '#' '#' '#']]
+episode:83,steps:2,selected_action:3,reward:0,state[[ 0.51515152  0.54740958  0.57184751  0.46138807  0.52394917  0.56989247
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51515152  0.54740958  0.57184751  0.46138807  0.52394917  0.56989247
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51612903  0.55913978  0.56500489  0.45552297  0.52394917  0.57184751
+   0.00097752  0.0117302  -0.00684262 -0.0058651   0.          0.00195503]
+ [ 0.51612903  0.56989247  0.55718475  0.45063539  0.52346041  0.57184751
+   0.          0.01075269 -0.00782014 -0.00488759 -0.00048876  0.        ]]
+actNumber:0,episode:83,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']]
+episode:83,steps:3,selected_action:3,reward:-1,state[[ 0.51515152  0.54740958  0.57184751  0.46138807  0.52394917  0.56989247
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51612903  0.55913978  0.56500489  0.45552297  0.52394917  0.57184751
+   0.00097752  0.0117302  -0.00684262 -0.0058651   0.          0.00195503]
+ [ 0.51612903  0.56989247  0.55718475  0.45063539  0.52346041  0.57184751
+   0.          0.01075269 -0.00782014 -0.00488759 -0.00048876  0.        ]
+ [ 0.51710655  0.57478006  0.55131965  0.44868035  0.52297165  0.56989247
+   0.00097752  0.00488759 -0.0058651  -0.00195503 -0.00048876 -0.00195503]]
+actNumber:0,episode:83,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']]
+episode:83,steps:4,total_reward:-1
+---------finish---------
+---------start---------
+episode:84,initialState:[[0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]]
+episode:84,steps:0,selected_action:3,reward:0,state[[0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:84,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:84,steps:1,selected_action:3,reward:0,state[[0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53567937 0.59824047 0.57575758 0.49657869 0.55156403 0.61681329
+  0.         0.         0.         0.         0.         0.        ]
+ [0.54447703 0.61192571 0.57673509 0.50146628 0.55865103 0.6344086
+  0.00879765 0.01368524 0.00097752 0.00488759 0.007087   0.01759531]]
+actNumber:0,episode:84,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:84,steps:2,selected_action:3,reward:0,state[[ 0.53567937  0.59824047  0.57575758  0.49657869  0.55156403  0.61681329
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53567937  0.59824047  0.57575758  0.49657869  0.55156403  0.61681329
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54447703  0.61192571  0.57673509  0.50146628  0.55865103  0.6344086
+   0.00879765  0.01368524  0.00097752  0.00488759  0.007087    0.01759531]
+ [ 0.55034213  0.61974585  0.56304985  0.48778104  0.55522972  0.61876833
+   0.0058651   0.00782014 -0.01368524 -0.01368524 -0.00342131 -0.01564027]]
+actNumber:0,episode:84,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:84,steps:3,selected_action:3,reward:0,state[[ 0.53567937  0.59824047  0.57575758  0.49657869  0.55156403  0.61681329
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.54447703  0.61192571  0.57673509  0.50146628  0.55865103  0.6344086
+   0.00879765  0.01368524  0.00097752  0.00488759  0.007087    0.01759531]
+ [ 0.55034213  0.61974585  0.56304985  0.48778104  0.55522972  0.61876833
+   0.0058651   0.00782014 -0.01368524 -0.01368524 -0.00342131 -0.01564027]
+ [ 0.5601173   0.61583578  0.53176931  0.47702835  0.54618768  0.61192571
+   0.00977517 -0.00391007 -0.03128055 -0.01075269 -0.00904203 -0.00684262]]
+actNumber:0,episode:84,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:84,steps:4,selected_action:3,reward:0,state[[ 0.54447703  0.61192571  0.57673509  0.50146628  0.55865103  0.6344086
+   0.00879765  0.01368524  0.00097752  0.00488759  0.007087    0.01759531]
+ [ 0.55034213  0.61974585  0.56304985  0.48778104  0.55522972  0.61876833
+   0.0058651   0.00782014 -0.01368524 -0.01368524 -0.00342131 -0.01564027]
+ [ 0.5601173   0.61583578  0.53176931  0.47702835  0.54618768  0.61192571
+   0.00977517 -0.00391007 -0.03128055 -0.01075269 -0.00904203 -0.00684262]
+ [ 0.57086999  0.63049853  0.53176931  0.49364614  0.55669599  0.61779081
+   0.01075269  0.01466276  0.          0.01661779  0.01050831  0.0058651 ]]
+actNumber:0,episode:84,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:84,steps:5,selected_action:0,reward:0,state[[ 0.55034213  0.61974585  0.56304985  0.48778104  0.55522972  0.61876833
+   0.0058651   0.00782014 -0.01368524 -0.01368524 -0.00342131 -0.01564027]
+ [ 0.5601173   0.61583578  0.53176931  0.47702835  0.54618768  0.61192571
+   0.00977517 -0.00391007 -0.03128055 -0.01075269 -0.00904203 -0.00684262]
+ [ 0.57086999  0.63049853  0.53176931  0.49364614  0.55669599  0.61779081
+   0.01075269  0.01466276  0.          0.01661779  0.01050831  0.0058651 ]
+ [ 0.56989247  0.62463343  0.49755621  0.48191593  0.54349951  0.59726295
+  -0.00097752 -0.0058651  -0.0342131  -0.0117302  -0.01319648 -0.02052786]]
+actNumber:0,episode:84,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['↓' '←' '←' '←' '←' '←' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:84,steps:6,selected_action:3,reward:-1,state[[ 0.5601173   0.61583578  0.53176931  0.47702835  0.54618768  0.61192571
+   0.00977517 -0.00391007 -0.03128055 -0.01075269 -0.00904203 -0.00684262]
+ [ 0.57086999  0.63049853  0.53176931  0.49364614  0.55669599  0.61779081
+   0.01075269  0.01466276  0.          0.01661779  0.01050831  0.0058651 ]
+ [ 0.56989247  0.62463343  0.49755621  0.48191593  0.54349951  0.59726295
+  -0.00097752 -0.0058651  -0.0342131  -0.0117302  -0.01319648 -0.02052786]
+ [ 0.54447703  0.6226784   0.53274682  0.49462366  0.54863148  0.61192571
+  -0.02541545 -0.00195503  0.03519062  0.01270772  0.00513196  0.01466276]]
+actNumber:0,episode:84,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['↓' '←' '←' '←' '←' '←' '#' '#']
+ ['x' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:84,steps:7,total_reward:-1
+---------finish---------
+---------start---------
+episode:85,initialState:[[0.50928641 0.53372434 0.57966764 0.4740958  0.52419355 0.5659824
+  0.         0.         0.         0.         0.         0.        ]
+ [0.50928641 0.53372434 0.57966764 0.4740958  0.52419355 0.5659824
+  0.         0.         0.         0.         0.         0.        ]
+ [0.50928641 0.53372434 0.57966764 0.4740958  0.52419355 0.5659824
+  0.         0.         0.         0.         0.         0.        ]
+ [0.50928641 0.53372434 0.57966764 0.4740958  0.52419355 0.5659824
+  0.         0.         0.         0.         0.         0.        ]]
+episode:85,steps:0,selected_action:3,reward:0,state[[0.50928641 0.53372434 0.57966764 0.4740958  0.52419355 0.5659824
+  0.         0.         0.         0.         0.         0.        ]
+ [0.50928641 0.53372434 0.57966764 0.4740958  0.52419355 0.5659824
+  0.         0.         0.         0.         0.         0.        ]
+ [0.50928641 0.53372434 0.57966764 0.4740958  0.52419355 0.5659824
+  0.         0.         0.         0.         0.         0.        ]
+ [0.50928641 0.53372434 0.57966764 0.4740958  0.52419355 0.5659824
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:85,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:85,steps:1,selected_action:3,reward:0,state[[ 0.50928641  0.53372434  0.57966764  0.4740958   0.52419355  0.5659824
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.50928641  0.53372434  0.57966764  0.4740958   0.52419355  0.5659824
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.50928641  0.53372434  0.57966764  0.4740958   0.52419355  0.5659824
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.514174    0.55034213  0.57282502  0.46529814  0.52565982  0.57086999
+   0.00488758  0.01661779 -0.00684262 -0.00879765  0.00146628  0.00488759]]
+actNumber:0,episode:85,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:85,steps:2,selected_action:3,reward:0,state[[ 0.50928641  0.53372434  0.57966764  0.4740958   0.52419355  0.5659824
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.50928641  0.53372434  0.57966764  0.4740958   0.52419355  0.5659824
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.514174    0.55034213  0.57282502  0.46529814  0.52565982  0.57086999
+   0.00488758  0.01661779 -0.00684262 -0.00879765  0.00146628  0.00488759]
+ [ 0.52394917  0.57086999  0.57184751  0.46236559  0.53225806  0.57478006
+   0.00977517  0.02052786 -0.00097752 -0.00293255  0.00659824  0.00391007]]
+actNumber:0,episode:85,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:85,steps:3,selected_action:3,reward:0,state[[ 0.50928641  0.53372434  0.57966764  0.4740958   0.52419355  0.5659824
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.514174    0.55034213  0.57282502  0.46529814  0.52565982  0.57086999
+   0.00488758  0.01661779 -0.00684262 -0.00879765  0.00146628  0.00488759]
+ [ 0.52394917  0.57086999  0.57184751  0.46236559  0.53225806  0.57478006
+   0.00977517  0.02052786 -0.00097752 -0.00293255  0.00659824  0.00391007]
+ [ 0.53176931  0.59139785  0.57771261  0.46920821  0.54252199  0.58357771
+   0.00782014  0.02052786  0.0058651   0.00684262  0.01026393  0.00879765]]
+actNumber:0,episode:85,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:85,steps:4,selected_action:3,reward:0,state[[ 0.514174    0.55034213  0.57282502  0.46529814  0.52565982  0.57086999
+   0.00488758  0.01661779 -0.00684262 -0.00879765  0.00146628  0.00488759]
+ [ 0.52394917  0.57086999  0.57184751  0.46236559  0.53225806  0.57478006
+   0.00977517  0.02052786 -0.00097752 -0.00293255  0.00659824  0.00391007]
+ [ 0.53176931  0.59139785  0.57771261  0.46920821  0.54252199  0.58357771
+   0.00782014  0.02052786  0.0058651   0.00684262  0.01026393  0.00879765]
+ [ 0.52981427  0.59921799  0.57575758  0.47702835  0.54545455  0.5943304
+  -0.00195503  0.00782014 -0.00195503  0.00782014  0.00293255  0.01075269]]
+actNumber:0,episode:85,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:85,steps:5,selected_action:3,reward:-1,state[[ 0.52394917  0.57086999  0.57184751  0.46236559  0.53225806  0.57478006
+   0.00977517  0.02052786 -0.00097752 -0.00293255  0.00659824  0.00391007]
+ [ 0.53176931  0.59139785  0.57771261  0.46920821  0.54252199  0.58357771
+   0.00782014  0.02052786  0.0058651   0.00684262  0.01026393  0.00879765]
+ [ 0.52981427  0.59921799  0.57575758  0.47702835  0.54545455  0.5943304
+  -0.00195503  0.00782014 -0.00195503  0.00782014  0.00293255  0.01075269]
+ [ 0.5200391   0.59237537  0.55913978  0.46823069  0.53494624  0.58944281
+  -0.00977517 -0.00684262 -0.01661779 -0.00879765 -0.01050831 -0.00488759]]
+actNumber:0,episode:85,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' 'o' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:85,steps:6,total_reward:-1
+---------finish---------
+---------start---------
+episode:86,initialState:[[0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]]
+episode:86,steps:0,selected_action:3,reward:0,state[[0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:86,step:0
+[['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:86,steps:1,selected_action:3,reward:0,state[[0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55131965 0.50342131 0.47214076 0.59139785 0.52956989 0.51906158
+  0.01270772 0.00879765 0.01075269 0.00879765 0.01026393 0.01466276]]
+actNumber:0,episode:86,step:1
+[['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:86,steps:2,selected_action:3,reward:0,state[[0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53861193 0.49462366 0.46138807 0.5826002  0.51930596 0.50439883
+  0.         0.         0.         0.         0.         0.        ]
+ [0.55131965 0.50342131 0.47214076 0.59139785 0.52956989 0.51906158
+  0.01270772 0.00879765 0.01075269 0.00879765 0.01026393 0.01466276]
+ [0.56695992 0.50928641 0.48093842 0.5943304  0.53787879 0.53079179
+  0.01564027 0.0058651  0.00879765 0.00293255 0.0083089  0.0117302 ]]
+actNumber:0,episode:86,step:2
+[['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:86,steps:3,selected_action:3,reward:0,state[[ 0.53861193  0.49462366  0.46138807  0.5826002   0.51930596  0.50439883
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.55131965  0.50342131  0.47214076  0.59139785  0.52956989  0.51906158
+   0.01270772  0.00879765  0.01075269  0.00879765  0.01026393  0.01466276]
+ [ 0.56695992  0.50928641  0.48093842  0.5943304   0.53787879  0.53079179
+   0.01564027  0.0058651   0.00879765  0.00293255  0.0083089   0.0117302 ]
+ [ 0.58064516  0.50928641  0.48387097  0.58748778  0.54032258  0.53861193
+   0.01368524  0.          0.00293255 -0.00684262  0.00244379  0.00782014]]
+actNumber:0,episode:86,step:3
+[['#' '#' 'x' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:86,steps:4,selected_action:3,reward:0,state[[ 0.55131965  0.50342131  0.47214076  0.59139785  0.52956989  0.51906158
+   0.01270772  0.00879765  0.01075269  0.00879765  0.01026393  0.01466276]
+ [ 0.56695992  0.50928641  0.48093842  0.5943304   0.53787879  0.53079179
+   0.01564027  0.0058651   0.00879765  0.00293255  0.0083089   0.0117302 ]
+ [ 0.58064516  0.50928641  0.48387097  0.58748778  0.54032258  0.53861193
+   0.01368524  0.          0.00293255 -0.00684262  0.00244379  0.00782014]
+ [ 0.58553275  0.50342131  0.47898338  0.57478006  0.53567937  0.54056696
+   0.00488759 -0.0058651  -0.00488759 -0.01270772 -0.00464321  0.00195503]]
+actNumber:0,episode:86,step:4
+[['#' 'x' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:86,steps:5,selected_action:3,reward:0,state[[ 0.56695992  0.50928641  0.48093842  0.5943304   0.53787879  0.53079179
+   0.01564027  0.0058651   0.00879765  0.00293255  0.0083089   0.0117302 ]
+ [ 0.58064516  0.50928641  0.48387097  0.58748778  0.54032258  0.53861193
+   0.01368524  0.          0.00293255 -0.00684262  0.00244379  0.00782014]
+ [ 0.58553275  0.50342131  0.47898338  0.57478006  0.53567937  0.54056696
+   0.00488759 -0.0058651  -0.00488759 -0.01270772 -0.00464321  0.00195503]
+ [ 0.58651026  0.49657869  0.47507331  0.56500489  0.53079179  0.54740958
+   0.00097752 -0.00684262 -0.00391007 -0.00977517 -0.00488758  0.00684262]]
+actNumber:0,episode:86,step:5
+[['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:86,steps:6,selected_action:3,reward:-1,state[[ 0.58064516  0.50928641  0.48387097  0.58748778  0.54032258  0.53861193
+   0.01368524  0.          0.00293255 -0.00684262  0.00244379  0.00782014]
+ [ 0.58553275  0.50342131  0.47898338  0.57478006  0.53567937  0.54056696
+   0.00488759 -0.0058651  -0.00488759 -0.01270772 -0.00464321  0.00195503]
+ [ 0.58651026  0.49657869  0.47507331  0.56500489  0.53079179  0.54740958
+   0.00097752 -0.00684262 -0.00391007 -0.00977517 -0.00488758  0.00684262]
+ [ 0.5826002   0.49462366  0.48093842  0.56695992  0.53128055  0.55718475
+  -0.00391007 -0.00195503  0.0058651   0.00195503  0.00048876  0.00977517]]
+actNumber:0,episode:86,step:6
+[['x' '←' '←' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:86,steps:7,total_reward:-1
+---------finish---------
+---------start---------
+episode:87,initialState:[[0.60997067 0.58553275 0.45259042 0.50342131 0.53787879 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60997067 0.58553275 0.45259042 0.50342131 0.53787879 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60997067 0.58553275 0.45259042 0.50342131 0.53787879 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60997067 0.58553275 0.45259042 0.50342131 0.53787879 0.59530792
+  0.         0.         0.         0.         0.         0.        ]]
+episode:87,steps:0,selected_action:3,reward:0,state[[0.60997067 0.58553275 0.45259042 0.50342131 0.53787879 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60997067 0.58553275 0.45259042 0.50342131 0.53787879 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60997067 0.58553275 0.45259042 0.50342131 0.53787879 0.59530792
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60997067 0.58553275 0.45259042 0.50342131 0.53787879 0.59530792
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:87,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:87,steps:1,selected_action:3,reward:-1,state[[ 0.60997067  0.58553275  0.45259042  0.50342131  0.53787879  0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60997067  0.58553275  0.45259042  0.50342131  0.53787879  0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.60997067  0.58553275  0.45259042  0.50342131  0.53787879  0.59530792
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.61974585  0.59530792  0.46236559  0.49071359  0.54203324  0.58748778
+   0.00977517  0.00977517  0.00977517 -0.01270772  0.00415445 -0.00782014]]
+actNumber:0,episode:87,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:87,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:88,initialState:[[0.60899316 0.62561095 0.47702835 0.49462366 0.55156403 0.61974585
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62561095 0.47702835 0.49462366 0.55156403 0.61974585
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62561095 0.47702835 0.49462366 0.55156403 0.61974585
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62561095 0.47702835 0.49462366 0.55156403 0.61974585
+  0.         0.         0.         0.         0.         0.        ]]
+episode:88,steps:0,selected_action:3,reward:-1,state[[0.60899316 0.62561095 0.47702835 0.49462366 0.55156403 0.61974585
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62561095 0.47702835 0.49462366 0.55156403 0.61974585
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62561095 0.47702835 0.49462366 0.55156403 0.61974585
+  0.         0.         0.         0.         0.         0.        ]
+ [0.60899316 0.62561095 0.47702835 0.49462366 0.55156403 0.61974585
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:88,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['x' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:88,steps:1,total_reward:-1
+---------finish---------
+---------start---------
+episode:89,initialState:[[0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]]
+episode:89,steps:0,selected_action:3,reward:0,state[[0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:89,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:89,steps:1,selected_action:3,reward:0,state[[0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56500489 0.60801564 0.54740958 0.48875855 0.55229717 0.62072336
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56891496 0.61779081 0.54740958 0.49560117 0.55742913 0.63929619
+  0.00391007 0.00977517 0.         0.00684262 0.00513197 0.01857283]]
+actNumber:0,episode:89,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:89,steps:2,selected_action:3,reward:0,state[[ 0.56500489  0.60801564  0.54740958  0.48875855  0.55229717  0.62072336
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56500489  0.60801564  0.54740958  0.48875855  0.55229717  0.62072336
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56891496  0.61779081  0.54740958  0.49560117  0.55742913  0.63929619
+   0.00391007  0.00977517  0.          0.00684262  0.00513197  0.01857283]
+ [ 0.57282502  0.61388074  0.51124145  0.4740958   0.54301075  0.61681329
+   0.00391007 -0.00391007 -0.03616813 -0.02150538 -0.01441838 -0.02248289]]
+actNumber:0,episode:89,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:89,steps:3,selected_action:3,reward:0,state[[ 0.56500489  0.60801564  0.54740958  0.48875855  0.55229717  0.62072336
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56891496  0.61779081  0.54740958  0.49560117  0.55742913  0.63929619
+   0.00391007  0.00977517  0.          0.00684262  0.00513197  0.01857283]
+ [ 0.57282502  0.61388074  0.51124145  0.4740958   0.54301075  0.61681329
+   0.00391007 -0.00391007 -0.03616813 -0.02150538 -0.01441838 -0.02248289]
+ [ 0.57282502  0.61583578  0.48778104  0.47702835  0.53836755  0.61290323
+   0.          0.00195503 -0.02346041  0.00293255 -0.00464321 -0.00391007]]
+actNumber:0,episode:89,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:89,steps:4,selected_action:3,reward:-1,state[[ 0.56891496  0.61779081  0.54740958  0.49560117  0.55742913  0.63929619
+   0.00391007  0.00977517  0.          0.00684262  0.00513197  0.01857283]
+ [ 0.57282502  0.61388074  0.51124145  0.4740958   0.54301075  0.61681329
+   0.00391007 -0.00391007 -0.03616813 -0.02150538 -0.01441838 -0.02248289]
+ [ 0.57282502  0.61583578  0.48778104  0.47702835  0.53836755  0.61290323
+   0.          0.00195503 -0.02346041  0.00293255 -0.00464321 -0.00391007]
+ [ 0.58944281  0.63343109  0.48387097  0.49560117  0.55058651  0.61290323
+   0.01661779  0.01759531 -0.00391007  0.01857283  0.01221896  0.        ]]
+actNumber:0,episode:89,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:89,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:90,initialState:[[0.52394917 0.60215054 0.58455523 0.48875855 0.54985337 0.60117302
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60215054 0.58455523 0.48875855 0.54985337 0.60117302
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60215054 0.58455523 0.48875855 0.54985337 0.60117302
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60215054 0.58455523 0.48875855 0.54985337 0.60117302
+  0.         0.         0.         0.         0.         0.        ]]
+episode:90,steps:0,selected_action:3,reward:0,state[[0.52394917 0.60215054 0.58455523 0.48875855 0.54985337 0.60117302
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60215054 0.58455523 0.48875855 0.54985337 0.60117302
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60215054 0.58455523 0.48875855 0.54985337 0.60117302
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52394917 0.60215054 0.58455523 0.48875855 0.54985337 0.60117302
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:90,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:90,steps:1,selected_action:1,reward:0,state[[ 0.52394917  0.60215054  0.58455523  0.48875855  0.54985337  0.60117302
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52394917  0.60215054  0.58455523  0.48875855  0.54985337  0.60117302
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52394917  0.60215054  0.58455523  0.48875855  0.54985337  0.60117302
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51124145  0.59139785  0.56109482  0.4740958   0.53445748  0.59139785
+  -0.01270772 -0.01075269 -0.02346041 -0.01466276 -0.01539589 -0.00977517]]
+actNumber:0,episode:90,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:90,steps:2,selected_action:3,reward:0,state[[ 0.52394917  0.60215054  0.58455523  0.48875855  0.54985337  0.60117302
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52394917  0.60215054  0.58455523  0.48875855  0.54985337  0.60117302
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51124145  0.59139785  0.56109482  0.4740958   0.53445748  0.59139785
+  -0.01270772 -0.01075269 -0.02346041 -0.01466276 -0.01539589 -0.00977517]
+ [ 0.51612903  0.6001955   0.5483871   0.47507331  0.53494624  0.59628543
+   0.00488759  0.00879765 -0.01270772  0.00097752  0.00048876  0.00488759]]
+actNumber:0,episode:90,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:90,steps:3,selected_action:3,reward:-1,state[[ 0.52394917  0.60215054  0.58455523  0.48875855  0.54985337  0.60117302
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.51124145  0.59139785  0.56109482  0.4740958   0.53445748  0.59139785
+  -0.01270772 -0.01075269 -0.02346041 -0.01466276 -0.01539589 -0.00977517]
+ [ 0.51612903  0.6001955   0.5483871   0.47507331  0.53494624  0.59628543
+   0.00488759  0.00879765 -0.01270772  0.00097752  0.00048876  0.00488759]
+ [ 0.52101662  0.60899316  0.54349951  0.48387097  0.53934506  0.60215054
+   0.00488759  0.00879765 -0.00488759  0.00879765  0.00439883  0.0058651 ]]
+actNumber:0,episode:90,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '←' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:90,steps:4,total_reward:-1
+---------finish---------
+---------start---------
+episode:91,initialState:[[0.52981427 0.58944281 0.59237537 0.49755621 0.55229717 0.60899316
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52981427 0.58944281 0.59237537 0.49755621 0.55229717 0.60899316
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52981427 0.58944281 0.59237537 0.49755621 0.55229717 0.60899316
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52981427 0.58944281 0.59237537 0.49755621 0.55229717 0.60899316
+  0.         0.         0.         0.         0.         0.        ]]
+episode:91,steps:0,selected_action:3,reward:0,state[[0.52981427 0.58944281 0.59237537 0.49755621 0.55229717 0.60899316
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52981427 0.58944281 0.59237537 0.49755621 0.55229717 0.60899316
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52981427 0.58944281 0.59237537 0.49755621 0.55229717 0.60899316
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52981427 0.58944281 0.59237537 0.49755621 0.55229717 0.60899316
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:91,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:91,steps:1,selected_action:3,reward:0,state[[ 0.52981427  0.58944281  0.59237537  0.49755621  0.55229717  0.60899316
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52981427  0.58944281  0.59237537  0.49755621  0.55229717  0.60899316
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52981427  0.58944281  0.59237537  0.49755621  0.55229717  0.60899316
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52394917  0.59726295  0.59530792  0.50244379  0.55474096  0.62170088
+  -0.0058651   0.00782014  0.00293255  0.00488759  0.00244379  0.01270772]]
+actNumber:0,episode:91,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:91,steps:2,selected_action:3,reward:0,state[[ 0.52981427  0.58944281  0.59237537  0.49755621  0.55229717  0.60899316
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52981427  0.58944281  0.59237537  0.49755621  0.55229717  0.60899316
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52394917  0.59726295  0.59530792  0.50244379  0.55474096  0.62170088
+  -0.0058651   0.00782014  0.00293255  0.00488759  0.00244379  0.01270772]
+ [ 0.53567937  0.61583578  0.59921799  0.51221896  0.56573803  0.62952102
+   0.0117302   0.01857283  0.00391007  0.00977517  0.01099707  0.00782014]]
+actNumber:0,episode:91,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:91,steps:3,selected_action:3,reward:0,state[[ 0.52981427  0.58944281  0.59237537  0.49755621  0.55229717  0.60899316
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52394917  0.59726295  0.59530792  0.50244379  0.55474096  0.62170088
+  -0.0058651   0.00782014  0.00293255  0.00488759  0.00244379  0.01270772]
+ [ 0.53567937  0.61583578  0.59921799  0.51221896  0.56573803  0.62952102
+   0.0117302   0.01857283  0.00391007  0.00977517  0.01099707  0.00782014]
+ [ 0.53079179  0.61094819  0.58064516  0.50146628  0.55596285  0.62170088
+  -0.00488758 -0.00488759 -0.01857283 -0.01075269 -0.00977517 -0.00782014]]
+actNumber:0,episode:91,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:91,steps:4,selected_action:3,reward:0,state[[ 0.52394917  0.59726295  0.59530792  0.50244379  0.55474096  0.62170088
+  -0.0058651   0.00782014  0.00293255  0.00488759  0.00244379  0.01270772]
+ [ 0.53567937  0.61583578  0.59921799  0.51221896  0.56573803  0.62952102
+   0.0117302   0.01857283  0.00391007  0.00977517  0.01099707  0.00782014]
+ [ 0.53079179  0.61094819  0.58064516  0.50146628  0.55596285  0.62170088
+  -0.00488758 -0.00488759 -0.01857283 -0.01075269 -0.00977517 -0.00782014]
+ [ 0.54252199  0.62561095  0.58651026  0.51319648  0.56695992  0.62561095
+   0.0117302   0.01466276  0.0058651   0.0117302   0.01099707  0.00391007]]
+actNumber:0,episode:91,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:91,steps:5,selected_action:3,reward:-1,state[[ 0.53567937  0.61583578  0.59921799  0.51221896  0.56573803  0.62952102
+   0.0117302   0.01857283  0.00391007  0.00977517  0.01099707  0.00782014]
+ [ 0.53079179  0.61094819  0.58064516  0.50146628  0.55596285  0.62170088
+  -0.00488758 -0.00488759 -0.01857283 -0.01075269 -0.00977517 -0.00782014]
+ [ 0.54252199  0.62561095  0.58651026  0.51319648  0.56695992  0.62561095
+   0.0117302   0.01466276  0.0058651   0.0117302   0.01099707  0.00391007]
+ [ 0.55327468  0.63147605  0.57380254  0.50733138  0.56647116  0.60997067
+   0.01075269  0.0058651  -0.01270772 -0.0058651  -0.00048876 -0.01564027]]
+actNumber:0,episode:91,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:91,steps:6,total_reward:-1
+---------finish---------
+---------start---------
+episode:92,initialState:[[0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]]
+episode:92,steps:0,selected_action:3,reward:0,state[[0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:92,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:92,steps:1,selected_action:3,reward:0,state[[0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]
+ [0.53763441 0.6001955  0.5542522  0.4799609  0.54301075 0.61779081
+  0.         0.         0.         0.         0.         0.        ]
+ [0.5483871  0.61485826 0.55913978 0.49266862 0.55376344 0.6344086
+  0.01075269 0.01466276 0.00488759 0.01270772 0.01075269 0.01661779]]
+actNumber:0,episode:92,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:92,steps:2,selected_action:3,reward:0,state[[ 0.53763441  0.6001955   0.5542522   0.4799609   0.54301075  0.61779081
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.53763441  0.6001955   0.5542522   0.4799609   0.54301075  0.61779081
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5483871   0.61485826  0.55913978  0.49266862  0.55376344  0.6344086
+   0.01075269  0.01466276  0.00488759  0.01270772  0.01075269  0.01661779]
+ [ 0.56207234  0.62072336  0.53665689  0.4799609   0.54985337  0.61192571
+   0.01368524  0.0058651  -0.02248289 -0.01270772 -0.00391007 -0.02248289]]
+actNumber:0,episode:92,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:92,steps:3,selected_action:3,reward:0,state[[ 0.53763441  0.6001955   0.5542522   0.4799609   0.54301075  0.61779081
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5483871   0.61485826  0.55913978  0.49266862  0.55376344  0.6344086
+   0.01075269  0.01466276  0.00488759  0.01270772  0.01075269  0.01661779]
+ [ 0.56207234  0.62072336  0.53665689  0.4799609   0.54985337  0.61192571
+   0.01368524  0.0058651  -0.02248289 -0.01270772 -0.00391007 -0.02248289]
+ [ 0.56891496  0.62756598  0.52297165  0.48387097  0.55083089  0.60703812
+   0.00684262  0.00684262 -0.01368524  0.00391007  0.00097752 -0.00488759]]
+actNumber:0,episode:92,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:92,steps:4,selected_action:3,reward:-1,state[[ 0.5483871   0.61485826  0.55913978  0.49266862  0.55376344  0.6344086
+   0.01075269  0.01466276  0.00488759  0.01270772  0.01075269  0.01661779]
+ [ 0.56207234  0.62072336  0.53665689  0.4799609   0.54985337  0.61192571
+   0.01368524  0.0058651  -0.02248289 -0.01270772 -0.00391007 -0.02248289]
+ [ 0.56891496  0.62756598  0.52297165  0.48387097  0.55083089  0.60703812
+   0.00684262  0.00684262 -0.01368524  0.00391007  0.00097752 -0.00488759]
+ [ 0.55913978  0.62072336  0.49951124  0.48973607  0.54227762  0.61290323
+  -0.00977517 -0.00684262 -0.02346041  0.0058651  -0.00855327  0.0058651 ]]
+actNumber:0,episode:92,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:92,steps:5,total_reward:-1
+---------finish---------
+---------start---------
+episode:93,initialState:[[0.58553275 0.61290323 0.52297165 0.48778104 0.55229717 0.6285435
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61290323 0.52297165 0.48778104 0.55229717 0.6285435
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61290323 0.52297165 0.48778104 0.55229717 0.6285435
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61290323 0.52297165 0.48778104 0.55229717 0.6285435
+  0.         0.         0.         0.         0.         0.        ]]
+episode:93,steps:0,selected_action:3,reward:0,state[[0.58553275 0.61290323 0.52297165 0.48778104 0.55229717 0.6285435
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61290323 0.52297165 0.48778104 0.55229717 0.6285435
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61290323 0.52297165 0.48778104 0.55229717 0.6285435
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58553275 0.61290323 0.52297165 0.48778104 0.55229717 0.6285435
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:93,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' 'x' '←' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:93,steps:1,selected_action:3,reward:0,state[[ 0.58553275  0.61290323  0.52297165  0.48778104  0.55229717  0.6285435
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58553275  0.61290323  0.52297165  0.48778104  0.55229717  0.6285435
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58553275  0.61290323  0.52297165  0.48778104  0.55229717  0.6285435
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5943304   0.62170088  0.51026393  0.48289345  0.55229717  0.62365591
+   0.00879765  0.00879765 -0.01270772 -0.00488759  0.         -0.00488759]]
+actNumber:0,episode:93,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' 'x' '←' '←' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:93,steps:2,selected_action:3,reward:0,state[[ 0.58553275  0.61290323  0.52297165  0.48778104  0.55229717  0.6285435
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58553275  0.61290323  0.52297165  0.48778104  0.55229717  0.6285435
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5943304   0.62170088  0.51026393  0.48289345  0.55229717  0.62365591
+   0.00879765  0.00879765 -0.01270772 -0.00488759  0.         -0.00488759]
+ [ 0.59042033  0.62561095  0.49266862  0.49560117  0.55107527  0.63343109
+  -0.00391007  0.00391007 -0.01759531  0.01270772 -0.0012219   0.00977517]]
+actNumber:0,episode:93,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['x' '←' '←' '←' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:93,steps:3,selected_action:3,reward:-1,state[[ 0.58553275  0.61290323  0.52297165  0.48778104  0.55229717  0.6285435
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.5943304   0.62170088  0.51026393  0.48289345  0.55229717  0.62365591
+   0.00879765  0.00879765 -0.01270772 -0.00488759  0.         -0.00488759]
+ [ 0.59042033  0.62561095  0.49266862  0.49560117  0.55107527  0.63343109
+  -0.00391007  0.00391007 -0.01759531  0.01270772 -0.0012219   0.00977517]
+ [ 0.60801564  0.63538612  0.47702835  0.49560117  0.55400782  0.61290323
+   0.01759531  0.00977517 -0.01564027  0.          0.00293255 -0.02052786]]
+actNumber:0,episode:93,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['x' '←' '←' '←' 'o' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:93,steps:4,total_reward:-1
+---------finish---------
+---------start---------
+episode:94,initialState:[[0.56891496 0.59921799 0.59921799 0.56891496 0.58406647 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56891496 0.59921799 0.59921799 0.56891496 0.58406647 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56891496 0.59921799 0.59921799 0.56891496 0.58406647 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56891496 0.59921799 0.59921799 0.56891496 0.58406647 0.64320626
+  0.         0.         0.         0.         0.         0.        ]]
+episode:94,steps:0,selected_action:3,reward:0,state[[0.56891496 0.59921799 0.59921799 0.56891496 0.58406647 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56891496 0.59921799 0.59921799 0.56891496 0.58406647 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56891496 0.59921799 0.59921799 0.56891496 0.58406647 0.64320626
+  0.         0.         0.         0.         0.         0.        ]
+ [0.56891496 0.59921799 0.59921799 0.56891496 0.58406647 0.64320626
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:94,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:94,steps:1,selected_action:3,reward:0,state[[ 0.56891496  0.59921799  0.59921799  0.56891496  0.58406647  0.64320626
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56891496  0.59921799  0.59921799  0.56891496  0.58406647  0.64320626
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56891496  0.59921799  0.59921799  0.56891496  0.58406647  0.64320626
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57282502  0.60410557  0.57086999  0.53861193  0.57160313  0.64418377
+   0.00391007  0.00488759 -0.028348   -0.03030303 -0.01246334  0.00097752]]
+actNumber:0,episode:94,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:94,steps:2,selected_action:2,reward:0,state[[ 0.56891496  0.59921799  0.59921799  0.56891496  0.58406647  0.64320626
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.56891496  0.59921799  0.59921799  0.56891496  0.58406647  0.64320626
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57282502  0.60410557  0.57086999  0.53861193  0.57160313  0.64418377
+   0.00391007  0.00488759 -0.028348   -0.03030303 -0.01246334  0.00097752]
+ [ 0.59139785  0.61974585  0.56402737  0.52297165  0.57453568  0.64027371
+   0.01857283  0.01564027 -0.00684262 -0.01564027  0.00293255 -0.00391007]]
+actNumber:0,episode:94,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '→' 'x' '←' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:94,steps:3,selected_action:3,reward:0,state[[ 0.56891496  0.59921799  0.59921799  0.56891496  0.58406647  0.64320626
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57282502  0.60410557  0.57086999  0.53861193  0.57160313  0.64418377
+   0.00391007  0.00488759 -0.028348   -0.03030303 -0.01246334  0.00097752]
+ [ 0.59139785  0.61974585  0.56402737  0.52297165  0.57453568  0.64027371
+   0.01857283  0.01564027 -0.00684262 -0.01564027  0.00293255 -0.00391007]
+ [ 0.57282502  0.60410557  0.57086999  0.53861193  0.57160313  0.64418377
+  -0.01857283 -0.01564027  0.00684262  0.01564027 -0.00293255  0.00391007]]
+actNumber:0,episode:94,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:94,steps:4,selected_action:3,reward:0,state[[ 0.57282502  0.60410557  0.57086999  0.53861193  0.57160313  0.64418377
+   0.00391007  0.00488759 -0.028348   -0.03030303 -0.01246334  0.00097752]
+ [ 0.59139785  0.61974585  0.56402737  0.52297165  0.57453568  0.64027371
+   0.01857283  0.01564027 -0.00684262 -0.01564027  0.00293255 -0.00391007]
+ [ 0.57282502  0.60410557  0.57086999  0.53861193  0.57160313  0.64418377
+  -0.01857283 -0.01564027  0.00684262  0.01564027 -0.00293255  0.00391007]
+ [ 0.59139785  0.61974585  0.56402737  0.52297165  0.57453568  0.64027371
+   0.01857283  0.01564027 -0.00684262 -0.01564027  0.00293255 -0.00391007]]
+actNumber:0,episode:94,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:94,steps:5,selected_action:1,reward:1,state[[ 0.59139785  0.61974585  0.56402737  0.52297165  0.57453568  0.64027371
+   0.01857283  0.01564027 -0.00684262 -0.01564027  0.00293255 -0.00391007]
+ [ 0.57282502  0.60410557  0.57086999  0.53861193  0.57160313  0.64418377
+  -0.01857283 -0.01564027  0.00684262  0.01564027 -0.00293255  0.00391007]
+ [ 0.59139785  0.61974585  0.56402737  0.52297165  0.57453568  0.64027371
+   0.01857283  0.01564027 -0.00684262 -0.01564027  0.00293255 -0.00391007]
+ [ 0.58748778  0.62365591  0.55034213  0.514174    0.56891496  0.65200391
+  -0.00391007  0.00391007 -0.01368524 -0.00879765 -0.00562072  0.0117302 ]]
+actNumber:0,episode:94,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '#' '#' '#' '#']
+ ['#' '#' '#' '↑' '←' '←' '←' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:94,steps:6,total_reward:1
+---------finish---------
+---------start---------
+episode:95,initialState:[[0.63147605 0.59042033 0.51124145 0.59237537 0.5813783  0.63831867
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63147605 0.59042033 0.51124145 0.59237537 0.5813783  0.63831867
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63147605 0.59042033 0.51124145 0.59237537 0.5813783  0.63831867
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63147605 0.59042033 0.51124145 0.59237537 0.5813783  0.63831867
+  0.         0.         0.         0.         0.         0.        ]]
+episode:95,steps:0,selected_action:3,reward:0,state[[0.63147605 0.59042033 0.51124145 0.59237537 0.5813783  0.63831867
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63147605 0.59042033 0.51124145 0.59237537 0.5813783  0.63831867
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63147605 0.59042033 0.51124145 0.59237537 0.5813783  0.63831867
+  0.         0.         0.         0.         0.         0.        ]
+ [0.63147605 0.59042033 0.51124145 0.59237537 0.5813783  0.63831867
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:95,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:95,steps:1,selected_action:3,reward:0,state[[ 0.63147605  0.59042033  0.51124145  0.59237537  0.5813783   0.63831867
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.63147605  0.59042033  0.51124145  0.59237537  0.5813783   0.63831867
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.63147605  0.59042033  0.51124145  0.59237537  0.5813783   0.63831867
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.62072336  0.58651026  0.49853372  0.56891496  0.56867058  0.63343109
+  -0.01075269 -0.00391007 -0.01270772 -0.02346041 -0.01270772 -0.00488759]]
+actNumber:0,episode:95,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:95,steps:2,selected_action:3,reward:0,state[[ 0.63147605  0.59042033  0.51124145  0.59237537  0.5813783   0.63831867
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.63147605  0.59042033  0.51124145  0.59237537  0.5813783   0.63831867
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.62072336  0.58651026  0.49853372  0.56891496  0.56867058  0.63343109
+  -0.01075269 -0.00391007 -0.01270772 -0.02346041 -0.01270772 -0.00488759]
+ [ 0.62658846  0.59335288  0.49853372  0.55131965  0.56744868  0.62463343
+   0.0058651   0.00684262  0.         -0.01759531 -0.0012219  -0.00879765]]
+actNumber:0,episode:95,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:95,steps:3,selected_action:3,reward:-1,state[[ 0.63147605  0.59042033  0.51124145  0.59237537  0.5813783   0.63831867
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.62072336  0.58651026  0.49853372  0.56891496  0.56867058  0.63343109
+  -0.01075269 -0.00391007 -0.01270772 -0.02346041 -0.01270772 -0.00488759]
+ [ 0.62658846  0.59335288  0.49853372  0.55131965  0.56744868  0.62463343
+   0.0058651   0.00684262  0.         -0.01759531 -0.0012219  -0.00879765]
+ [ 0.63929619  0.60801564  0.51808407  0.5542522   0.57991202  0.6285435
+   0.01270772  0.01466276  0.01955034  0.00293255  0.01246334  0.00391007]]
+actNumber:0,episode:95,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' 'o' '#']
+ ['#' '#' '#' 'o' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:95,steps:4,total_reward:-1
+---------finish---------
+---------start---------
+episode:96,initialState:[[0.52297165 0.58748778 0.55816227 0.46334311 0.5329912  0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52297165 0.58748778 0.55816227 0.46334311 0.5329912  0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52297165 0.58748778 0.55816227 0.46334311 0.5329912  0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52297165 0.58748778 0.55816227 0.46334311 0.5329912  0.5826002
+  0.         0.         0.         0.         0.         0.        ]]
+episode:96,steps:0,selected_action:3,reward:0,state[[0.52297165 0.58748778 0.55816227 0.46334311 0.5329912  0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52297165 0.58748778 0.55816227 0.46334311 0.5329912  0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52297165 0.58748778 0.55816227 0.46334311 0.5329912  0.5826002
+  0.         0.         0.         0.         0.         0.        ]
+ [0.52297165 0.58748778 0.55816227 0.46334311 0.5329912  0.5826002
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:96,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:96,steps:1,selected_action:3,reward:-1,state[[ 0.52297165  0.58748778  0.55816227  0.46334311  0.5329912   0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52297165  0.58748778  0.55816227  0.46334311  0.5329912   0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52297165  0.58748778  0.55816227  0.46334311  0.5329912   0.5826002
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.52101662  0.59042033  0.55522972  0.46529814  0.5329912   0.58553275
+  -0.00195503  0.00293255 -0.00293255  0.00195503  0.          0.00293255]]
+actNumber:0,episode:96,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' 'o' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:96,steps:2,total_reward:-1
+---------finish---------
+---------start---------
+episode:97,initialState:[[0.57184751 0.60508309 0.60703812 0.57184751 0.58895406 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57184751 0.60508309 0.60703812 0.57184751 0.58895406 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57184751 0.60508309 0.60703812 0.57184751 0.58895406 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57184751 0.60508309 0.60703812 0.57184751 0.58895406 0.64711633
+  0.         0.         0.         0.         0.         0.        ]]
+episode:97,steps:0,selected_action:3,reward:0,state[[0.57184751 0.60508309 0.60703812 0.57184751 0.58895406 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57184751 0.60508309 0.60703812 0.57184751 0.58895406 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57184751 0.60508309 0.60703812 0.57184751 0.58895406 0.64711633
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57184751 0.60508309 0.60703812 0.57184751 0.58895406 0.64711633
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:97,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:97,steps:1,selected_action:3,reward:0,state[[ 0.57184751  0.60508309  0.60703812  0.57184751  0.58895406  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57184751  0.60508309  0.60703812  0.57184751  0.58895406  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57184751  0.60508309  0.60703812  0.57184751  0.58895406  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.61094819  0.57966764  0.54252199  0.57820137  0.64320626
+   0.00782014  0.0058651  -0.02737048 -0.02932551 -0.01075269 -0.00391007]]
+actNumber:0,episode:97,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:97,steps:2,selected_action:3,reward:0,state[[ 0.57184751  0.60508309  0.60703812  0.57184751  0.58895406  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57184751  0.60508309  0.60703812  0.57184751  0.58895406  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.61094819  0.57966764  0.54252199  0.57820137  0.64320626
+   0.00782014  0.0058651  -0.02737048 -0.02932551 -0.01075269 -0.00391007]
+ [ 0.59824047  0.62952102  0.58064516  0.53665689  0.58626588  0.64711633
+   0.01857283  0.01857283  0.00097752 -0.0058651   0.00806452  0.00391007]]
+actNumber:0,episode:97,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:97,steps:3,selected_action:3,reward:0,state[[ 0.57184751  0.60508309  0.60703812  0.57184751  0.58895406  0.64711633
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57966764  0.61094819  0.57966764  0.54252199  0.57820137  0.64320626
+   0.00782014  0.0058651  -0.02737048 -0.02932551 -0.01075269 -0.00391007]
+ [ 0.59824047  0.62952102  0.58064516  0.53665689  0.58626588  0.64711633
+   0.01857283  0.01857283  0.00097752 -0.0058651   0.00806452  0.00391007]
+ [ 0.59139785  0.62365591  0.55522972  0.514174    0.57111437  0.64711633
+  -0.00684262 -0.0058651  -0.02541544 -0.02248289 -0.01515152  0.        ]]
+actNumber:0,episode:97,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' '#' 'o' '#' 'o' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:97,steps:4,selected_action:1,reward:0,state[[ 0.57966764  0.61094819  0.57966764  0.54252199  0.57820137  0.64320626
+   0.00782014  0.0058651  -0.02737048 -0.02932551 -0.01075269 -0.00391007]
+ [ 0.59824047  0.62952102  0.58064516  0.53665689  0.58626588  0.64711633
+   0.01857283  0.01857283  0.00097752 -0.0058651   0.00806452  0.00391007]
+ [ 0.59139785  0.62365591  0.55522972  0.514174    0.57111437  0.64711633
+  -0.00684262 -0.0058651  -0.02541544 -0.02248289 -0.01515152  0.        ]
+ [ 0.6001955   0.63831867  0.55034213  0.5200391   0.57722385  0.65591398
+   0.00879765  0.01466276 -0.00488759  0.0058651   0.00610948  0.00879765]]
+actNumber:0,episode:97,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' '#' 'x' 'o' '#' 'o' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:97,steps:5,selected_action:3,reward:0,state[[ 0.59824047  0.62952102  0.58064516  0.53665689  0.58626588  0.64711633
+   0.01857283  0.01857283  0.00097752 -0.0058651   0.00806452  0.00391007]
+ [ 0.59139785  0.62365591  0.55522972  0.514174    0.57111437  0.64711633
+  -0.00684262 -0.0058651  -0.02541544 -0.02248289 -0.01515152  0.        ]
+ [ 0.6001955   0.63831867  0.55034213  0.5200391   0.57722385  0.65591398
+   0.00879765  0.01466276 -0.00488759  0.0058651   0.00610948  0.00879765]
+ [ 0.60606061  0.63147605  0.5259042   0.51612903  0.56989247  0.65298143
+   0.0058651  -0.00684262 -0.02443793 -0.00391007 -0.00733138 -0.00293255]]
+actNumber:0,episode:97,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['#' 'x' '←' 'o' '#' 'o' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:97,steps:6,selected_action:3,reward:0,state[[ 0.59139785  0.62365591  0.55522972  0.514174    0.57111437  0.64711633
+  -0.00684262 -0.0058651  -0.02541544 -0.02248289 -0.01515152  0.        ]
+ [ 0.6001955   0.63831867  0.55034213  0.5200391   0.57722385  0.65591398
+   0.00879765  0.01466276 -0.00488759  0.0058651   0.00610948  0.00879765]
+ [ 0.60606061  0.63147605  0.5259042   0.51612903  0.56989247  0.65298143
+   0.0058651  -0.00684262 -0.02443793 -0.00391007 -0.00733138 -0.00293255]
+ [ 0.62561095  0.64809384  0.5200391   0.51808407  0.57795699  0.64418377
+   0.01955034  0.01661779 -0.0058651   0.00195503  0.00806452 -0.00879765]]
+actNumber:0,episode:97,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['x' '←' '←' 'o' '#' 'o' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:97,steps:7,selected_action:3,reward:-1,state[[ 0.6001955   0.63831867  0.55034213  0.5200391   0.57722385  0.65591398
+   0.00879765  0.01466276 -0.00488759  0.0058651   0.00610948  0.00879765]
+ [ 0.60606061  0.63147605  0.5259042   0.51612903  0.56989247  0.65298143
+   0.0058651  -0.00684262 -0.02443793 -0.00391007 -0.00733138 -0.00293255]
+ [ 0.62561095  0.64809384  0.5200391   0.51808407  0.57795699  0.64418377
+   0.01955034  0.01661779 -0.0058651   0.00195503  0.00806452 -0.00879765]
+ [ 0.62658846  0.64907136  0.51808407  0.52297165  0.57917889  0.63831867
+   0.00097752  0.00097752 -0.00195503  0.00488759  0.0012219  -0.0058651 ]]
+actNumber:0,episode:97,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' 'o' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' 'o' '#' '#']
+ ['x' '←' '←' 'o' '#' 'o' '#' '#']
+ ['#' '#' '↑' '←' '←' '←' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:97,steps:8,total_reward:-1
+---------finish---------
+---------start---------
+episode:98,initialState:[[0.58162268 0.54447703 0.51124145 0.58748778 0.55620723 0.61094819
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.54447703 0.51124145 0.58748778 0.55620723 0.61094819
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.54447703 0.51124145 0.58748778 0.55620723 0.61094819
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.54447703 0.51124145 0.58748778 0.55620723 0.61094819
+  0.         0.         0.         0.         0.         0.        ]]
+episode:98,steps:0,selected_action:3,reward:0,state[[0.58162268 0.54447703 0.51124145 0.58748778 0.55620723 0.61094819
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.54447703 0.51124145 0.58748778 0.55620723 0.61094819
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.54447703 0.51124145 0.58748778 0.55620723 0.61094819
+  0.         0.         0.         0.         0.         0.        ]
+ [0.58162268 0.54447703 0.51124145 0.58748778 0.55620723 0.61094819
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:98,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'x' '←' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:98,steps:1,selected_action:3,reward:0,state[[ 0.58162268  0.54447703  0.51124145  0.58748778  0.55620723  0.61094819
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58162268  0.54447703  0.51124145  0.58748778  0.55620723  0.61094819
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58162268  0.54447703  0.51124145  0.58748778  0.55620723  0.61094819
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58553275  0.5542522   0.49169111  0.57575758  0.55180841  0.61681329
+   0.00391007  0.00977517 -0.01955034 -0.0117302  -0.00439883  0.0058651 ]]
+actNumber:0,episode:98,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'x' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:98,steps:2,selected_action:3,reward:0,state[[ 0.58162268  0.54447703  0.51124145  0.58748778  0.55620723  0.61094819
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58162268  0.54447703  0.51124145  0.58748778  0.55620723  0.61094819
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58553275  0.5542522   0.49169111  0.57575758  0.55180841  0.61681329
+   0.00391007  0.00977517 -0.01955034 -0.0117302  -0.00439883  0.0058651 ]
+ [ 0.58944281  0.56402737  0.46529814  0.55034213  0.54227762  0.61094819
+   0.00391007  0.00977517 -0.02639296 -0.02541545 -0.00953079 -0.0058651 ]]
+actNumber:0,episode:98,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:98,steps:3,selected_action:3,reward:0,state[[ 0.58162268  0.54447703  0.51124145  0.58748778  0.55620723  0.61094819
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58553275  0.5542522   0.49169111  0.57575758  0.55180841  0.61681329
+   0.00391007  0.00977517 -0.01955034 -0.0117302  -0.00439883  0.0058651 ]
+ [ 0.58944281  0.56402737  0.46529814  0.55034213  0.54227762  0.61094819
+   0.00391007  0.00977517 -0.02639296 -0.02541545 -0.00953079 -0.0058651 ]
+ [ 0.59726295  0.57184751  0.44868035  0.52394917  0.535435    0.60215054
+   0.00782014  0.00782014 -0.01661779 -0.02639296 -0.00684262 -0.00879765]]
+actNumber:0,episode:98,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:98,steps:4,selected_action:3,reward:0,state[[ 0.58553275  0.5542522   0.49169111  0.57575758  0.55180841  0.61681329
+   0.00391007  0.00977517 -0.01955034 -0.0117302  -0.00439883  0.0058651 ]
+ [ 0.58944281  0.56402737  0.46529814  0.55034213  0.54227762  0.61094819
+   0.00391007  0.00977517 -0.02639296 -0.02541545 -0.00953079 -0.0058651 ]
+ [ 0.59726295  0.57184751  0.44868035  0.52394917  0.535435    0.60215054
+   0.00782014  0.00782014 -0.01661779 -0.02639296 -0.00684262 -0.00879765]
+ [ 0.60899316  0.58162268  0.44868035  0.49755621  0.5342131   0.59237537
+   0.0117302   0.00977517  0.         -0.02639296 -0.0012219  -0.00977517]]
+actNumber:0,episode:98,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:98,steps:5,selected_action:3,reward:-1,state[[ 0.58944281  0.56402737  0.46529814  0.55034213  0.54227762  0.61094819
+   0.00391007  0.00977517 -0.02639296 -0.02541545 -0.00953079 -0.0058651 ]
+ [ 0.59726295  0.57184751  0.44868035  0.52394917  0.535435    0.60215054
+   0.00782014  0.00782014 -0.01661779 -0.02639296 -0.00684262 -0.00879765]
+ [ 0.60899316  0.58162268  0.44868035  0.49755621  0.5342131   0.59237537
+   0.0117302   0.00977517  0.         -0.02639296 -0.0012219  -0.00977517]
+ [ 0.61681329  0.58944281  0.45943304  0.48387097  0.53739003  0.58455523
+   0.00782014  0.00782014  0.01075269 -0.01368524  0.00317693 -0.00782014]]
+actNumber:0,episode:98,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '←' '←' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' 'o' 'o' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:98,steps:6,total_reward:-1
+---------finish---------
+---------start---------
+episode:99,initialState:[[0.57380254 0.62072336 0.55816227 0.50635386 0.56476051 0.64516129
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57380254 0.62072336 0.55816227 0.50635386 0.56476051 0.64516129
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57380254 0.62072336 0.55816227 0.50635386 0.56476051 0.64516129
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57380254 0.62072336 0.55816227 0.50635386 0.56476051 0.64516129
+  0.         0.         0.         0.         0.         0.        ]]
+episode:99,steps:0,selected_action:3,reward:0,state[[0.57380254 0.62072336 0.55816227 0.50635386 0.56476051 0.64516129
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57380254 0.62072336 0.55816227 0.50635386 0.56476051 0.64516129
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57380254 0.62072336 0.55816227 0.50635386 0.56476051 0.64516129
+  0.         0.         0.         0.         0.         0.        ]
+ [0.57380254 0.62072336 0.55816227 0.50635386 0.56476051 0.64516129
+  0.         0.         0.         0.         0.         0.        ]]
+actNumber:0,episode:99,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:99,steps:1,selected_action:3,reward:0,state[[ 0.57380254  0.62072336  0.55816227  0.50635386  0.56476051  0.64516129
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57380254  0.62072336  0.55816227  0.50635386  0.56476051  0.64516129
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57380254  0.62072336  0.55816227  0.50635386  0.56476051  0.64516129
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58748778  0.62658846  0.53372434  0.49266862  0.5601173   0.62365591
+   0.01368524  0.0058651  -0.02443793 -0.01368524 -0.00464321 -0.02150538]]
+actNumber:0,episode:99,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:99,steps:2,selected_action:3,reward:0,state[[ 0.57380254  0.62072336  0.55816227  0.50635386  0.56476051  0.64516129
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.57380254  0.62072336  0.55816227  0.50635386  0.56476051  0.64516129
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58748778  0.62658846  0.53372434  0.49266862  0.5601173   0.62365591
+   0.01368524  0.0058651  -0.02443793 -0.01368524 -0.00464321 -0.02150538]
+ [ 0.59335288  0.63343109  0.51808407  0.49951124  0.56109482  0.62072336
+   0.0058651   0.00684262 -0.01564027  0.00684262  0.00097752 -0.00293255]]
+actNumber:0,episode:99,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:99,steps:3,selected_action:3,reward:-1,state[[ 0.57380254  0.62072336  0.55816227  0.50635386  0.56476051  0.64516129
+   0.          0.          0.          0.          0.          0.        ]
+ [ 0.58748778  0.62658846  0.53372434  0.49266862  0.5601173   0.62365591
+   0.01368524  0.0058651  -0.02443793 -0.01368524 -0.00464321 -0.02150538]
+ [ 0.59335288  0.63343109  0.51808407  0.49951124  0.56109482  0.62072336
+   0.0058651   0.00684262 -0.01564027  0.00684262  0.00097752 -0.00293255]
+ [ 0.57771261  0.62170088  0.485826    0.49657869  0.54545455  0.61681329
+  -0.01564027 -0.0117302  -0.03225806 -0.00293255 -0.01564027 -0.00391007]]
+actNumber:0,episode:99,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['x' '←' '←' '←' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+episode:99,steps:4,total_reward:-1
+---------finish---------
+
+
+
+actNumber:2,episode:2450,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' 'o']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2450,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' 'o']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2450,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' 'o']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2450,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' 'o']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2450,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' 'o']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2450,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' 'o']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2450,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' 'o']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2450,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' 'o']
+ ['#' '#' '#' '#' 'o' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2450,step:8
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' 'o']
+ ['#' '#' '#' '#' 'o' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2450,step:9
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '→' 'x' 'o']
+ ['#' '#' '#' '#' 'o' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2500,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'x' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2500,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2500,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2500,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2500,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2500,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2500,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2500,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2500,step:8
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' 'o' 'x' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '#' '#']
+ ['#' '#' '#' '#' '#' '↑' '←' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2550,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2550,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2550,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2550,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2550,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' 'x' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2550,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' 'x' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2550,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' 'x' '#' '#' '#' 'o' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2550,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '→' 'x' '#' '#' 'o' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2550,step:8
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '→' '→' 'x' '#' 'o' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2550,step:9
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' 'o' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' 'o' '#']
+ ['#' '#' '→' '→' '→' 'x' 'o' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '↑' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2600,step:0
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2600,step:1
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2600,step:2
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' 'x' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2600,step:3
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' 'x' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2600,step:4
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '→' 'x' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2600,step:5
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '→' '→' 'x' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2600,step:6
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' 'o' 'o' '#']
+ ['#' '#' '#' '#' '#' 'o' '#' '#']
+ ['#' '→' '→' '→' 'x' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
+actNumber:2,episode:2600,step:7
+[['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' '#' '#' 'o' '#']
+ ['#' '#' '#' '#' 'o' 'o' 'o' '#']
+ ['#' '#' '#' '#' 'x' 'o' '#' '#']
+ ['#' '→' '→' '→' '↑' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '↑' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']
+ ['#' '#' '#' '#' '#' '#' '#' '#']]
