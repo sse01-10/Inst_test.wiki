@@ -1,272 +1,303 @@
-# -*- coding: utf-8 -*-
-# Main.py
-from __future__ import print_function
+#include <SoftwareSerial.h>
+#include <VarSpeedServo.h>
 
-from RN42 import RN42
-from time import sleep
-import RPi.GPIO as GPIO
-import sys
-import time
-import datetime
-from venv import bias
+VarSpeedServo actuatorX;
+VarSpeedServo actuatorY;
 
-class QN:
-    DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
-    MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
-    WEIGHT_PAHT = 'Output\weight'
+#define SERVO_STEP  10  //DEG
+#define STABILIZATION_TIME 1800  //ms
+#define ADC_AVERAGING_POINTS  5.00000f
+#define ADC_CHANNEL 5
+#define ADC_VOLTS 5.00000f
+#define ADC_RESOLUTION  1023.00000f
 
-    def loadModel(self):
-        model = load_model(MODEL_FILE_NAME)
-        return model
+#define ERROR_FLOAT -1.0f
+#define ERROR_INT -1
 
-    def build_network(self):
+int adcArray[] = {0,1,2,3,4};
 
-        l_input = Input(shape=(1,4,12))
-        #reshapeする
-        fltn = Dense(128, activation='relu', name="in_")(l_input)
-        v = Dense(128, activation='relu', name="dense_v1_")(fltn)
-        v = Dense(1, name="dense_v2_")(v)
-        adv = Dense(128, activation='relu', name="dense_adv1_")(fltn)
-        adv = Dense(self.num_actions, name="dense_adv2_")(adv)
-        y = concatenate([v,adv])
-        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        print(l_output)
-        model = Model(input=l_input,output=l_output)
+//for debug
+#define  DIRECTION_X 'X'
+#define DIRECTION_Y 'Y'
+#define INDEX_STATE 0
+#define INDEX_DIRECTION 2
+#define INDEX_CONTROL_VALUE 4
+#define BAUDRATE_DEBUG  9600
 
-        s = tf.placeholder(tf.float32, [None, 4, 12])
-        q_values = model(s)
+enum STATE
+{
+  STATE_IDLE = 0,
+  STATE_MANUAL_RUNNING = 1,
+  STATE_AUTO_RUNNING = 2,
+  STATE_TEST = 3,
+};
 
+STATE currentState = STATE_IDLE;
+char* command;
 
-        #model_checpoint = ModelCheckpoint(
-        #            filepath = ai_lib.MODEL_FILE_NAME,
-        #            monitor = 'val_loss',
-        #            verbose = 0,
-        #            save_best_only = True,
-        #            save_weights_only = False,
-        #            mode = 'auto')
-        
+void setup()
+{
+   // for debug
+  Serial.begin(BAUDRATE_DEBUG);
+  
+  Serial.print("Initialize.");
+  // put your setup code here, to run once:
+  actuatorX.attach(11,544,2600);
+  actuatorY.attach(10);//,544,2600);
 
+  actuatorX.write(0,60,true);
+  actuatorY.write(50,60,true);
+  delay(1000);
+  actuatorX.detach();
+  actuatorY.detach();
+  Serial.print(".");
+  
+  BLESerial_Init();
+ 
+  Serial.println(" complete!!");
+}
 
-        return s, q_values, model
-
-
-
-class Utility:
-    self.state_size = 12
-    self.state_length = 4
-
-    def preprocess(self, observation):
-        #最新版に合わせること
-        return np.reshape(observation, (1,self.state_size))
-
-    def get_initial_state(self, observation):
-        #最新版に合わせること
-        state = [observation for _ in range(self.state_length)]
-
-        return np.stack(state, axis=0)
-
-
-
-class Main:
-    #""" Main Class """
-    GPIO_PIN_COLLECT = 27
-    GPIO_POUT_LED = 28
-    GPIO_PIN_PREDICT = 29
-    GPIO.setmode(GPIO.BCM)
-    GPIO.setup(GPIO_PIN_COLLECT,GPIO.IN)
-    #0610追加pinの対応関係を調査
-    GPIO.setup(GPIO_PIN_PREDICT,GPIO.IN)
-    GPIO.setup(GPIO_POUT_LED,GPIO.OUT)
-
-    # Setting & Connect
-    ras = RN42("ras", "00:06:66:8C:D5:EA", 1)
-    ras.connectBluetooth(ras.bdAddr,ras.port)
-
-    print("Entering main loop now",end='\n')
-
-    #必要事項
-    #1.通信の確立
-    #2.モードの切り替え
-    #  HIGHにするIOポートを切り替えることで実現する予定
-    #  2.1.データ収集 (GPIO27)
-    #  ==>現状で可能
-    #  2.2.データ識別 (GPIO29??)
-    #  ==>新規で追加
+void loop()
+{
+  // put your main code here, to run repeatedly:
+  switch(currentState)
+  {
+    case STATE_IDLE:
+      Command_Idle();
+    break;
     
-    #識別(実運用)流れ
-    #(R側のみの記述)
-    #1.ENVリセット
-    #2.リセットで得た初期角度をAに指令
-    #3.Aから初期状態を受け取る
-    #while(True):
-    #   4.状態をQに入力し、出力act[0-4]を受け取る
-    #   5.受け取った状態から最大のものを選択
-    #   If Max(act) == STOP:
-    #       break
-    #   6.現在の角度を計算しAに指令
-    #   7.Aから更新された状態を受け取る
-    #
+    case STATE_AUTO_RUNNING:
+      Serial.println("Auto Run Mode");
+      Command_AutoRun();
+    break;
 
-    #終了判定止まったら終了にする
-    #act[0-4]から最大値を算出するところ
-    #現在の角度とMax(act)を計算するところ
-    #終了判定するところ
+    //for debug
+    case STATE_MANUAL_RUNNING:
+      Serial.println("Manual Run Mode");
+      Command_ManualRun();
+    break;
 
-    def get_data(self, pinNum):
-        while 1:
-            if GPIO.input(pinNum) == GPIO.LOW:
-                    #stop program
-                    break
+    //for debug
+    case STATE_TEST:
+      Serial.println("Test Run Mode");
+      Command_Test();
+    break;
+  }
+  
+  delay(STABILIZATION_TIME);
+}
 
-            data += ras.sock.recv(1024)
-
-            if data.find('\n') > 0:                           
-                break      
-            
-            time.sleep(0.2)
-
-        return data
-
-    def collect_data(self):
-        #start program
-        ras.sock.send("2")
-        print("start continus",end='\n')
-        time.sleep(2)
-
-        while 1:
-            if GPIO.input(GPIO_PIN_COLLECT) == GPIO.LOW:
-                print("stop",end='\n')
-                ras.sock.send("c")
-                time.sleep(3)
-                tmp = ras.sock.recv(1024)
-                break
-            
-            
-            data = self.get_data(GPIO_PIN_COLLECT)
-                       
-            print(data, end="")
-            data = ''
+void Command_Idle()
+{
+  String s = BLESerial_Read();
+  char* rCommand = s.c_str();
+  String c;
+  
+  if(rCommand[0] != '\0')
+  {
+    if(rCommand[INDEX_STATE] == '1')
+    {
+      currentState = STATE_MANUAL_RUNNING;
+    }
+    else if(rCommand[INDEX_STATE] == '2')
+    {
+      currentState = STATE_AUTO_RUNNING;     
+    }
+    else if(rCommand[INDEX_STATE] == '3')
+    {
+      currentState = STATE_TEST;
+    }
+    
+    command = rCommand;
+    c = rCommand;
+    Serial.print("Recv Command : ");
+    Serial.println(c);
+  }
+}
 
 
+void Command_AutoRun()
+{
+  for(int degX = 0; degX < 150; degX +=SERVO_STEP)
+  {
+    //Serial.print("Write degX = ");
+    //Serial.println(degX);
+    actuatorX.attach(11,544,2600);
+    if(degX == 0)
+    {
+      actuatorX.write(50,60,true);
+    }
+    actuatorX.write(degX,60,true);
+    delay(STABILIZATION_TIME);
+    actuatorX.detach();
+    
+    for(int degY = 50; degY < 130; degY +=SERVO_STEP)
+    {
+      //Serial.print("Write degY = ");
+      //Serial.println(degY);
+      actuatorY.attach(10);//,544,2600);
 
-    def predict(self):
-        qn = QN()
-        #self.s, self.q_values, self.q_network = qn.build_network()
-        self.model = qn.loadModel()
-        print("load model",end='\n')
+      actuatorY.write(degY,60,true);
+      delay(STABILIZATION_TIME);
+      actuatorY.detach();
+      String s = BLESerial_Read();
+      char* rCommand = s.c_str();
+      if(rCommand[0] == 'c')
+      {
+        currentState = STATE_IDLE;
+        Serial.println("Cancel");
+        return;
+      }
+      
+      String responseWord = GetADCValue();
+      String header = String(degX) + "," + String(degY) + ",";
+      
+      Serial.print("response : ");
+      Serial.println(header + responseWord);
+      
+      BLESerial_Write(header + responseWord);
+    }
+  }
+}
 
-        #loadModel(with weight)
+String GetADCValue()
+{
+  int adc = 0;
+  String responseWord;
+  String sTmp;
+  
+  for(int iCh = 0; iCh < ADC_CHANNEL; iCh++)
+  {   
+    for(int cnt = 0; cnt < ADC_AVERAGING_POINTS; cnt++)
+    {
+      adc = analogRead(adcArray[iCh]);
+    }
+    
+    sTmp = adc;//((adc/ADC_AVERAGING_POINTS) * ADC_VOLTS / ADC_RESOLUTION);
+    //Serial.print("Ch(ADC)[");
+    //Serial.print(iCh);
+    //Serial.print("] : value =");
+    //Serial.println(sTmp);
 
-        utility = Utility()
-
-        dummy = bias()
-        self.env = dummy.make(tData, vData, args.env_name)
-        print("Create env",end='\n')
-
-        #ランダムにx,yが選択される
-        self.currentX, self.currentY = self.env.reset()
-        print("X=," + str(self.currentX) + ",Y=," + str(self.currentY),end='\n')
-
-        #Manual = COMMAND_3だと仮定する
-        ras.sock.send("3," + str(self.currentX) + "," + str(self,currentY),end='\n')
-
-        #周期性を持たせるため
-        sleep(2)
-
-        #
-        #(1,4,12)の型に変換する必要がある
-        #最新版を見ながら作りこむ必要がある
-        #
+    responseWord += sTmp;
+    if(iCh != ADC_CHANNEL-1)
+    {
+      responseWord += ",";
+    }
+  }
+  
+  return responseWord;
+}
 
 
-        state = self.get_data(GPIO_PIN_PREDICT)
+/*--------------------*/
+/*      Utility       */
+/*--------------------*/
+float StringToFloat(String s)
+{
+  float result;
+  char *ErrPtr;
+  
+  if(s=="") return ERROR_FLOAT;
+  result=strtod(s.c_str(),&ErrPtr);
+  if(*ErrPtr=='\0') {
+    return result;
+  } else {
+    return ERROR_FLOAT;
+  }
+}
 
-        NN_input = self.env.reshape_state(self, state)
-        # stateを4つコピーする
-        preprocessed_NN_input = utility.get_initial_state(NN_input)
+/*------------------------*/
+/*        debug           */
+/*------------------------*/
+void Command_ManualRun()
+{
+  char directions = command[INDEX_DIRECTION];
+  String sdeg = &command[INDEX_CONTROL_VALUE];
+  float fdeg = StringToFloat(sdeg);
+
+  if(directions == DIRECTION_X)
+  {
+    Serial.print("Write degX = ");
+    Serial.println(fdeg);
+    actuatorX.write(fdeg,30,true);
+  }
+  else if(directions == DIRECTION_Y)
+  {
+    Serial.print("Write degY = ");
+    Serial.println(fdeg);
+    //req. conversion degToPulse
+    actuatorY.write(fdeg,30,true);
+  }
+  else
+  {
+    Serial.print("requenst Error:");
+    Serial.println(directions);
+  }
+
+  delay(1000);
+  
+  String responseWord = GetADCValue();
+
+  BLESerial_Write(responseWord);
+
+  currentState = STATE_IDLE;
+}
+
+void Command_Test()
+{
+  Serial.println("Write degX = 0");
+  Serial.println("Write degY = 0");
+  actuatorX.write(0,30,true);
+  actuatorY.write(0,30,true);
+  delay(2000);
+
+  Serial.println("Write degX = 180");
+  Serial.println("Write degY = 180");
+  actuatorX.write(180,30,true);
+  actuatorY.write(90,30,true);
+  delay(2000);
+ 
+  currentState = STATE_IDLE;
+}
+
+main--------------------------------
 
 
-        while 1:
-            #Manual = COMMAND_3だと仮定する
-            ras.sock.send("3," + str(self.currentX) + "," + str(self,currentY))
+#include <SoftwareSerial.h>
+SoftwareSerial BLEtoSerial(2, 3); // RX, TX
 
-            #周期性を持たせるため
-            sleep(2)
+#define BAUDRATE_BLE  115200  
 
-            state = self.get_data(GPIO_PIN_PREDICT)
+void BLESerial_Init()
+{
+  BLEtoSerial.begin(BAUDRATE_BLE);
+}
 
-            #NN_inputのために現在値から差分を計算する
-            NN_input = self.env.reshape_state(self, state)
+String BLESerial_Read()
+{
+  String recvData = "";
+  String abc = "";
+  
+  BLEtoSerial.listen();
 
-            preprocessed_NN_input = utility.preprocess(NN_input)
+  while(BLEtoSerial.available() > 0)
+  {
+    char rTmp = BLEtoSerial.read();
+    recvData += rTmp;
+  }
 
-            NN_output = self.model.predict(feed_dict={self.s: [np.float32(preprocessed_NN_input)]})
-            print(NN_output,end='\n')
+  return recvData;
+}
 
-            selectedAction = np.argmax(NN_output)
+void BLESerial_Write(String wword)
+{
+  BLEtoSerial.listen();
 
-            #action = np.argmax(self.q_values.eval(feed_dict={self.s: [np.float32(state)]}))
+  delay(10);
+  
+  BLEtoSerial.println(wword);
+}
 
-            #ここで欲しいのはNN_output選択時の次のx,y(範囲外でないか、なども確認)
-            self.currentX, self.currentY, self.reward, self.done = self.env.step(selectedAction)
-            print("X=," + str(self.currentX) + ",Y=," + str(self.currentY),end='\n')
 
-            if self.done:
-                 #終わり
-                if reward < 0:
-                    print("out of range",end='\n')
-                else:
-                    print("Complete",end='\n')
-
-                #できるかどうか
-                GPIO.output(GPIO_POUT_LED) # highかlowにしたい
-                break
-
-    #Main loop
-    while 1:
-        
-        data = ''
-        try:
-            #Alexaからnode-RED経由でIOがリモートコントロールされる
-            if GPIO.input(GPIO_PIN_COLLECT) == GPIO.HIGH:
-                self.collect_data()
-
-            elif GPIO.input(GPIO_PIN_PREDICT) == GPIO.HIGH:
-                self.predict()
-            
-        except KeyboardInterrupt:
-            print("Key Interrupt")
-            ras.disconnect(ras.sock)
-
----------------------
-
-# -*- coding: utf-8 -*-
-# Main.py
-from __future__ import print_function
-
-from RN42 import RN42
-from time import sleep
-import RPi.GPIO as GPIO
-import sys
-import time
-import datetime
-
-class Main:
-    #""" Main Class """
-    GPIO.setmode(GPIO.BCM)
-    #GPIO.setup(4,GPIO.OUT)
-    GPIO.setup(27,GPIO.IN)
-    while 1:
-        data = ''
-        try:
-            if GPIO.input(27) == GPIO.HIGH:
-                print("High state")
-                #break
-            else:
-                print("low state")
-            time.sleep(1)
-            
-        except KeyboardInterrupt:
-            GPIO.cleanup()
-            ras.disconnect(ras.sock)
-
+--ble
