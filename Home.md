@@ -4,8 +4,11 @@
 VarSpeedServo actuatorX;
 VarSpeedServo actuatorY;
 
+#define	DEBUG 0	//1:debug mode
+
 #define SERVO_STEP  10  //DEG
 #define STABILIZATION_TIME 1800  //ms
+#define SEQUENCE_INTERVAL  1000  //ms
 #define ADC_AVERAGING_POINTS  5.00000f
 #define ADC_CHANNEL 5
 #define ADC_VOLTS 5.00000f
@@ -17,10 +20,12 @@ VarSpeedServo actuatorY;
 int adcArray[] = {0,1,2,3,4};
 
 //for debug
-#define  DIRECTION_X 'X'
+#define DIRECTION_X 'X'
 #define DIRECTION_Y 'Y'
+#define DIRECTION_XY 'XY'
 #define INDEX_STATE 0
 #define INDEX_DIRECTION 2
+#define INDEX_CONTROL_VALUE 4
 #define INDEX_CONTROL_VALUE 4
 #define BAUDRATE_DEBUG  9600
 
@@ -36,17 +41,20 @@ STATE currentState = STATE_IDLE;
 char* command;
 
 void setup()
-{
+{// put your setup code here, to run once:
    // for debug
   Serial.begin(BAUDRATE_DEBUG);
   
   Serial.print("Initialize.");
-  // put your setup code here, to run once:
+  
   actuatorX.attach(11,544,2600);
   actuatorY.attach(10);//,544,2600);
+  Serial.print(".");
 
   actuatorX.write(0,60,true);
   actuatorY.write(50,60,true);
+  Serial.print(".");
+
   delay(1000);
   actuatorX.detach();
   actuatorY.detach();
@@ -67,24 +75,24 @@ void loop()
     break;
     
     case STATE_AUTO_RUNNING:
-      Serial.println("Auto Run Mode");
+      Serial.println("Start Auto Run Mode");
       Command_AutoRun();
     break;
 
     //for debug
     case STATE_MANUAL_RUNNING:
-      Serial.println("Manual Run Mode");
+      Serial.println("Start Manual Run Mode");
       Command_ManualRun();
     break;
 
     //for debug
     case STATE_TEST:
-      Serial.println("Test Run Mode");
+      Serial.println("Start Test Run Mode");
       Command_Test();
     break;
   }
   
-  delay(STABILIZATION_TIME);
+  delay(SEQUENCE_INTERVAL);
 }
 
 void Command_Idle()
@@ -93,6 +101,7 @@ void Command_Idle()
   char* rCommand = s.c_str();
   String c;
   
+  //空データは無視するため
   if(rCommand[0] != '\0')
   {
     if(rCommand[INDEX_STATE] == '1')
@@ -120,8 +129,11 @@ void Command_AutoRun()
 {
   for(int degX = 0; degX < 150; degX +=SERVO_STEP)
   {
-    //Serial.print("Write degX = ");
-    //Serial.println(degX);
+#if DEBUG
+    Serial.print("Write degX = ");
+	Serial.println(degX);
+#endif
+
     actuatorX.attach(11,544,2600);
     if(degX == 0)
     {
@@ -133,8 +145,11 @@ void Command_AutoRun()
     
     for(int degY = 50; degY < 130; degY +=SERVO_STEP)
     {
-      //Serial.print("Write degY = ");
-      //Serial.println(degY);
+#if DEBUG
+		Serial.print("Write degY = ");
+		Serial.println(degY);
+#endif
+
       actuatorY.attach(10);//,544,2600);
 
       actuatorY.write(degY,60,true);
@@ -173,12 +188,14 @@ String GetADCValue()
       adc = analogRead(adcArray[iCh]);
     }
     
+	//平均すると桁落ちするためADC積算値をそのまま出力するように変更
     sTmp = adc;//((adc/ADC_AVERAGING_POINTS) * ADC_VOLTS / ADC_RESOLUTION);
-    //Serial.print("Ch(ADC)[");
-    //Serial.print(iCh);
-    //Serial.print("] : value =");
-    //Serial.println(sTmp);
-
+#if DEBUG
+    Serial.print("Ch(ADC)[");
+    Serial.print(iCh);
+    Serial.print("] : value =");
+    Serial.println(sTmp);
+#endif
     responseWord += sTmp;
     if(iCh != ADC_CHANNEL-1)
     {
@@ -207,9 +224,78 @@ float StringToFloat(String s)
   }
 }
 
+//カンマ区切りにしたい
+String[] ResponseWordSplitter()
+{
+	char SPLIT_KEYWORD = ',';
+	String[] s_list[10];
+	int currentStrIndex = 0;
+	String currentWord = "";
+
+	for (int i = 0; i < sizeof(command); i++)
+	{
+		if (command[i] == ',')
+		{
+			s_list[currentStrIndex] = currentWord;
+			currentStrIndex++;
+			currentWord = "";
+		}
+		else if(command[i] != '\0')
+		{
+			currentWord += command[i].c_str();
+		}
+	}
+	
+	return s_list;
+}
+
 /*------------------------*/
-/*        debug           */
+/*  debug → 実運用       */
 /*------------------------*/
+void Command_ManualRun()
+{
+	String[] commands = ResponseWordSplitter();
+	
+	if (commands[1] == DIRECTION_X)
+	{
+		Serial.print("Write degX = ");
+		float fdeg = StringToFloat(commands[2]);
+		Serial.println(fdeg);
+		actuatorX.write(fdeg, 30, true);
+	}
+	else if (commands[1] == DIRECTION_Y)
+	{
+		Serial.print("Write degY = ");
+		float fdeg = StringToFloat(commands[2]);
+		Serial.println(fdeg);
+		//req. conversion degToPulse
+		actuatorY.write(fdeg, 30, true);
+	}
+	else if (commands[1] == DIRECTION_XY)
+	{//バッファに１つまでしか入れていない。
+		float fdegX = StringToFloat(commands[2]);
+		float fdegY = StringToFloat(commands[3]);
+		Serial.print("Write degX = ");
+		Serial.print(fdegX);
+		Serial.print(", Write degY = ");
+		Serial.println(fdegY);
+	}
+	else
+	{
+		Serial.print("requenst Error:");
+		Serial.println(directions);
+	}
+
+	delay(STABILIZATION_TIME);
+
+	String responseWord = GetADCValue();
+
+	BLESerial_Write(responseWord);
+
+	currentState = STATE_IDLE;
+}
+
+# if 0
 void Command_ManualRun()
 {
   char directions = command[INDEX_DIRECTION];
@@ -229,13 +315,23 @@ void Command_ManualRun()
     //req. conversion degToPulse
     actuatorY.write(fdeg,30,true);
   }
+  else if (directions == DIRECTION_XY)
+  {//バッファに１つまでしか入れていない。
+	String sdeg = &command[INDEX_CONTROL_VALUE];
+	float fdeg = StringToFloat(sdeg);
+
+	Serial.print("Write degX = ");
+	Serial.print(fdeg);
+	Serial.print(", Write degY = ");
+	Serial.println(fdeg);
+  }
   else
   {
     Serial.print("requenst Error:");
     Serial.println(directions);
   }
 
-  delay(1000);
+  delay(STABILIZATION_TIME);
   
   String responseWord = GetADCValue();
 
@@ -243,6 +339,7 @@ void Command_ManualRun()
 
   currentState = STATE_IDLE;
 }
+#endif
 
 void Command_Test()
 {
