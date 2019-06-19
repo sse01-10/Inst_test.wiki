@@ -1,6 +1,8 @@
 #include <SoftwareSerial.h>
 #include <VarSpeedServo.h>
 
+//まずはランダム動作でも、動く仕組みを作る
+
 VarSpeedServo actuatorX;
 VarSpeedServo actuatorY;
 
@@ -241,14 +243,16 @@ std::vector<std::string> split(char* chr, int size, char del) {
 	}
 */
 
+#define SIZE_INDEX  4
+
 //vectorが無い場合
-bool split_no_vector(char* chr, int size, char del, std::string retVal[3]) {
+bool split_no_vector(char* chr, int size, char del, std::string retVal[SIZE_INDEX]) {
 	std::string subStr;
 	int index = 0;
 
 	for (int i = 0; i < size; i++) {
 		if (chr[i] == del) {
-			if (index >= 3)
+			if (index >= SIZE_INDEX)
 			{
 				return false;
 			}
@@ -262,7 +266,7 @@ bool split_no_vector(char* chr, int size, char del, std::string retVal[3]) {
 	}
 
 	//最後の要素はここで。
-	if (index >= 3)
+	if (index >= SIZE_INDEX)
 	{
 		return false;
 	}
@@ -301,7 +305,9 @@ bool split_no_vector(char* chr, int size, char del, std::string retVal[3]) {
 /*------------------------*/
 void Command_ManualRun()
 {
-	String s_list[4] = ;
+	String s_list[SIZE_INDEX];
+	char splitter = ',';
+	split_no_vector(commands, sizeof(commands), splitter, s_list);
 
 	if (commands[1] == DIRECTION_X)
 	{
@@ -445,3 +451,379 @@ void BLESerial_Write(String wword)
 
 
 --ble
+
+
+
+--py mix
+# -*- coding: utf-8 -*-
+# Main.py
+from __future__ import print_function
+
+from RN42 import RN42
+from time import sleep
+import RPi.GPIO as GPIO
+import sys
+import time
+import datetime
+from venv import bias
+
+class QN :
+	DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
+	MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
+	WEIGHT_PAHT = 'Output\weight'
+
+	def loadModel(self) :
+	model = load_model(MODEL_FILE_NAME)
+	return model
+
+	def build_network(self) :
+
+	l_input = Input(shape = (1, 4, 12))
+	#reshapeする
+	fltn = Dense(128, activation = 'relu', name = "in_")(l_input)
+	v = Dense(128, activation = 'relu', name = "dense_v1_")(fltn)
+	v = Dense(1, name = "dense_v2_")(v)
+	adv = Dense(128, activation = 'relu', name = "dense_adv1_")(fltn)
+	adv = Dense(self.num_actions, name = "dense_adv2_")(adv)
+	y = concatenate([v, adv])
+	l_output = Lambda(lambda a : K.expand_dims(a[:, 0], -1) + a[:, 1 : ] - tf.stop_gradient(K.mean(a[:, 1 : ], keepdims = True)), output_shape = (self.num_actions, ))(y)
+	print(l_output)
+	model = Model(input = l_input, output = l_output)
+
+	s = tf.placeholder(tf.float32, [None, 4, 12])
+	q_values = model(s)
+
+
+	#model_checpoint = ModelCheckpoint(
+		#            filepath = ai_lib.MODEL_FILE_NAME,
+		#            monitor = 'val_loss',
+		#            verbose = 0,
+		#            save_best_only = True,
+		#            save_weights_only = False,
+		#            mode = 'auto')
+
+
+
+	return s, q_values, model
+
+
+
+	class Utility :
+	self.state_size = 12
+	self.state_length = 4
+
+	def preprocess(self, observation) :
+	#最新版に合わせること
+	return np.reshape(observation, (1, self.state_size))
+
+	def get_initial_state(self, observation) :
+	#最新版に合わせること
+	state = [observation for _ in range(self.state_length)]
+
+	return np.stack(state, axis = 0)
+
+
+
+	class Main :
+#""" Main Class """
+	GPIO_PIN_COLLECT = 27
+	GPIO_POUT_LED = 28
+	GPIO_PIN_PREDICT = 29
+	GPIO.setmode(GPIO.BCM)
+	GPIO.setup(GPIO_PIN_COLLECT, GPIO.IN)
+	#0610追加pinの対応関係を調査!!
+	GPIO.setup(GPIO_PIN_PREDICT, GPIO.IN)
+	GPIO.setup(GPIO_POUT_LED, GPIO.OUT)
+
+	#エッジ検出ができる（ローエネルギー）
+	#GPIO.wait_for_edge(18, GPIO.RISING)
+
+	#エッジ検出時のイベント処理ができる
+	#イベントの登録その1
+	#GPIO.add_event_detect(18, GPIO.RISING)
+	#イベントの登録その2(別スレッドでコールバック関数を処理できる
+		#GPIO.add_event_detect([チャンネル], [検出したいエッジ], callback = [コールバック関数名])
+#
+		#イベントの検出
+#if GPIO.event_detected(18):
+		#エッジ検出イベント発生
+#else:
+		#エッジ検出イベント未発生
+
+		# Setting & Connect
+		ras = RN42("ras", "00:06:66:8C:D5:EA", 1)
+		ras.connectBluetooth(ras.bdAddr, ras.port)
+
+		print("Entering main loop now", end = '\n')
+
+		#必要事項
+		#1.通信の確立
+		#2.モードの切り替え
+		#  HIGHにするIOポートを切り替えることで実現する予定
+		#  2.1.データ収集(GPIO27)
+#  ==>現状で可能
+		#  2.2.データ識別(GPIO29 ? ? )
+#  ==>新規で追加
+
+		#識別(実運用)流れ
+#(R側のみの記述)
+		#1.ENVリセット
+		#2.リセットで得た初期角度をAに指令
+		#3.Aから初期状態を受け取る
+		#while (True) :
+		#   4.状態をQに入力し、出力act[0 - 4]を受け取る
+		#   5.受け取った状態から最大のものを選択
+		#   If Max(act) == STOP:
+#       break
+#   6.現在の角度を計算しAに指令
+#   7.Aから更新された状態を受け取る
+#
+
+#終了判定止まったら終了にする
+#act[0 - 4]から最大値を算出するところ
+#現在の角度とMax(act)を計算するところ
+#終了判定するところ
+
+def get_data(self, pinNum) :
+	while 1 :
+		if GPIO.input(pinNum) == GPIO.LOW :
+			#stop program
+			break
+
+			data += ras.sock.recv(1024)
+
+			if data.find('\n') > 0:
+break
+
+time.sleep(0.2)
+
+return data
+
+def collect_data(self) :
+	#start program
+	ras.sock.send("2")
+	print("start continus", end = '\n')
+	time.sleep(2)
+
+	while 1:
+if GPIO.input(GPIO_PIN_COLLECT) == GPIO.LOW :
+	print("stop", end = '\n')
+	ras.sock.send("c")
+	time.sleep(3)
+	tmp = ras.sock.recv(1024)
+	break
+
+
+	data = self.get_data(GPIO_PIN_COLLECT)
+
+	print(data, end = "")
+	data = ''
+
+
+	#開始したらLow、完了時はHIGH
+	#ピンを分けて、sucsess　と　failedで分けたい
+	def randomwl(self) :
+	GPIO.output(GPIO_POUT_LED, GPIO.LOW)
+	utility = Utility()
+
+	dummy = bias()
+	self.env = dummy.make(tData, vData, args.env_name)
+	print("Create env", end = '\n')
+
+	#ランダムにx, yが選択される
+	self.currentX, self.currentY = self.env.reset()
+	print("X=," + str(self.currentX) + ",Y=," + str(self.currentY), end = '\n')
+
+	#Manual = COMMAND_3だと仮定する
+	ras.sock.send("3," + str(self.currentX) + "," + str(self, currentY), end = '\n')
+
+	#周期性を持たせるため
+	sleep(2)
+
+#
+#(1,4,12)の型に変換する必要がある
+	#最新版を見ながら作りこむ必要がある
+#
+
+
+	state = self.get_data(GPIO_PIN_PREDICT)
+
+	NN_input = self.env.reshape_state(self, state)
+	# stateを4つコピーする
+	preprocessed_NN_input = utility.get_initial_state(NN_input)
+
+
+	while 1:
+ras.sock.send("1,XY," + str(self.currentX) + "," + str(self, currentY))
+#文字数カウントの場合は下記
+#ras.sock.send("1XY," + str(self.currentX) + "," + str(self, currentY))
+
+#周期性を持たせるため
+sleep(2)
+
+state = self.get_data(GPIO_PIN_PREDICT)
+
+#NN_inputのために現在値から差分を計算する
+NN_input = self.env.reshape_state(self, state)
+
+preprocessed_NN_input = utility.preprocess(NN_input)
+
+#NN_output = self.model.predict(feed_dict = { self.s: [np.float32(preprocessed_NN_input)] })
+#print(NN_output, end = '\n')
+
+#selectedAction = np.argmax(NN_output)
+selectedAction = random.randint(0, 5)
+
+#action = np.argmax(self.q_values.eval(feed_dict = { self.s: [np.float32(state)] }))
+
+#ここで欲しいのはNN_output選択時の次のx, y(範囲外でないか、なども確認)
+self.currentX, self.currentY, self.reward, self.done = self.env.step(selectedAction)
+print("X=," + str(self.currentX) + ",Y=," + str(self.currentY), end = '\n')
+
+if self.done:
+#終わり
+if reward < 0:
+print("out of range", end = '\n')
+else:
+print("Complete", end = '\n')
+
+GPIO.output(GPIO_POUT_LED, GPIO.HIGH)
+break
+
+
+
+
+
+def predict(self) :
+	qn = QN()
+	#self.s, self.q_values, self.q_network = qn.build_network()
+	self.model = qn.loadModel()
+	print("load model", end = '\n')
+
+	#loadModel(with weight)
+
+	utility = Utility()
+
+	dummy = bias()
+	self.env = dummy.make(tData, vData, args.env_name)
+	print("Create env", end = '\n')
+
+	#ランダムにx, yが選択される
+	self.currentX, self.currentY = self.env.reset()
+	print("X=," + str(self.currentX) + ",Y=," + str(self.currentY), end = '\n')
+
+	#Manual = COMMAND_3だと仮定する
+	ras.sock.send("3," + str(self.currentX) + "," + str(self, currentY), end = '\n')
+
+	#周期性を持たせるため
+	sleep(2)
+
+#
+#(1,4,12)の型に変換する必要がある
+	#最新版を見ながら作りこむ必要がある
+#
+
+
+	state = self.get_data(GPIO_PIN_PREDICT)
+
+	NN_input = self.env.reshape_state(self, state)
+	# stateを4つコピーする
+	preprocessed_NN_input = utility.get_initial_state(NN_input)
+
+
+	while 1:
+ras.sock.send("1,XY" + str(self.currentX) + "," + str(self, currentY))
+
+#周期性を持たせるため
+sleep(2)
+
+state = self.get_data(GPIO_PIN_PREDICT)
+
+#NN_inputのために現在値から差分を計算する
+NN_input = self.env.reshape_state(self, state)
+
+preprocessed_NN_input = utility.preprocess(NN_input)
+
+NN_output = self.model.predict(feed_dict = { self.s: [np.float32(preprocessed_NN_input)] })
+print(NN_output, end = '\n')
+
+selectedAction = np.argmax(NN_output)
+
+#action = np.argmax(self.q_values.eval(feed_dict = { self.s: [np.float32(state)] }))
+
+#ここで欲しいのはNN_output選択時の次のx, y(範囲外でないか、なども確認)
+self.currentX, self.currentY, self.reward, self.done = self.env.step(selectedAction)
+print("X=," + str(self.currentX) + ",Y=," + str(self.currentY), end = '\n')
+
+if self.done:
+#終わり
+if reward < 0:
+print("out of range", end = '\n')
+else:
+print("Complete", end = '\n')
+
+#できるかどうか
+GPIO.output(GPIO_POUT_LED) # highかlowにしたい
+break
+
+#Main loop
+while 1:
+
+data = ''
+try :
+	#Alexaからnode - RED経由でIOがリモートコントロールされる
+	if GPIO.input(GPIO_PIN_COLLECT) == GPIO.HIGH:
+self.collect_data()
+
+elif GPIO.input(GPIO_PIN_PREDICT) == GPIO.HIGH :
+	#うまく動いたら
+	#self.predict()
+	self.randomwl();
+
+except KeyboardInterrupt :
+print("Key Interrupt")
+ras.disconnect(ras.sock)
+
+-------------------- -
+
+# -*- coding: utf-8 -*-
+# Main.py
+from __future__ import print_function
+
+from RN42 import RN42
+from time import sleep
+import RPi.GPIO as GPIO
+import sys
+import time
+import datetime
+
+class Main :
+#""" Main Class """
+	GPIO.setmode(GPIO.BCM)
+	#GPIO.setup(4, GPIO.OUT)
+	GPIO.setup(27, GPIO.IN)
+
+	while 1:
+data = ''
+try :
+	if GPIO.input(27) == GPIO.HIGH :
+		print("High state")
+		#break
+	else :
+		print("low state")
+		time.sleep(1)
+
+		except KeyboardInterrupt :
+GPIO.cleanup()
+ras.disconnect(ras.sock)
+
+
+AIとIoTを組み合わせた研究ができるということで
+
+早稲田大学のスマートSEという研修へ第一期生として参加しました。
+
+当時の仕事の関係から光に注目し、太陽光パネルやセンサなどの電子部品を組み合わせたハードウェアと、AIを使用した制御ソフトで最も明るい方向へ向き続ける“ひまわりシステム”を製作しました。
+
+研修後も研究を続け、特定条件下ではありますがモータ制御に成功し、AIとIoTを組み合わせた開発の自信へつながりました。
+
+この研究を発展させ、先進技術を組み合わせたサービスを提供していきたいと考えています
