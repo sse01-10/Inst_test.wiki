@@ -19,16 +19,6 @@ VarSpeedServo actuatorY;
 
 int adcArray[] = {0,1,2,3,4};
 
-//for debug
-#define DIRECTION_X 'X'
-#define DIRECTION_Y 'Y'
-#define DIRECTION_XY 'XY'
-#define INDEX_STATE 0
-#define INDEX_DIRECTION 2
-#define INDEX_CONTROL_VALUE 4
-#define INDEX_CONTROL_VALUE 4
-#define BAUDRATE_DEBUG  9600
-
 enum STATE
 {
   STATE_IDLE = 0,
@@ -224,38 +214,95 @@ float StringToFloat(String s)
   }
 }
 
-//カンマ区切りにしたい
-String[] ResponseWordSplitter()
-{
-	char SPLIT_KEYWORD = ',';
-	String[] s_list[10];
-	int currentStrIndex = 0;
-	String currentWord = "";
+//vectorがある場合
+#include <vector>
 
-	for (int i = 0; i < sizeof(command); i++)
-	{
-		if (command[i] == ',')
-		{
-			s_list[currentStrIndex] = currentWord;
-			currentStrIndex++;
-			currentWord = "";
+std::vector<std::string> split(char* chr, int size, char del) {
+	std::vector<std::string> result;
+	std::string subStr;
+
+	for (int i = 0; i < size; i++) {
+		if (chr[i] == del) {
+			result.push_back(subStr);
+			subStr.clear();
 		}
-		else if(command[i] != '\0')
-		{
-			currentWord += command[i].c_str();
+		else {
+			subStr += chr[i];
 		}
 	}
-	
-	return s_list;
+
+	result.push_back(subStr);
+	return result;
 }
+/*　使用方法
+	char del = ',';
+	for (const auto subStr : split(chr, sizeof(chr), del)) {
+		std::cout << subStr << '\n';
+	}
+*/
+
+//vectorが無い場合
+bool split_no_vector(char* chr, int size, char del, std::string retVal[3]) {
+	std::string subStr;
+	int index = 0;
+
+	for (int i = 0; i < size; i++) {
+		if (chr[i] == del) {
+			if (index >= 3)
+			{
+				return false;
+			}
+
+			retVal[index++] = subStr;
+			subStr.clear();
+		}
+		else {
+			subStr += chr[i];
+		}
+	}
+
+	//最後の要素はここで。
+	if (index >= 3)
+	{
+		return false;
+	}
+
+	retVal[index] = subStr;
+	return true;
+}
+/*  使用方法
+		//vector未使用時
+		std::string s_list[3];
+		bool isComplete = split_no_vector(chr, sizeof(chr), del, s_list);
+		if (isComplete == false)
+		{
+			std::cout << "out of range error" << std::endl;
+		}
+		else
+		{
+			for (int i = 0; i < 3; i++)
+			{
+				std::cout << s_list[i] << std::endl;
+			}
+		}
+*/
+
+#define DIRECTION_X 'X'
+#define DIRECTION_Y 'Y'
+#define DIRECTION_XY 'XY'
+#define INDEX_STATE 0
+#define INDEX_DIRECTION 1
+#define INDEX_CONTROL_VALUE_X 2
+#define INDEX_CONTROL_VALUE_Y 3
+#define BAUDRATE_DEBUG  9600
 
 /*------------------------*/
 /*  debug → 実運用       */
 /*------------------------*/
 void Command_ManualRun()
 {
-	String[] commands = ResponseWordSplitter();
-	
+	String s_list[4] = ;
+
 	if (commands[1] == DIRECTION_X)
 	{
 		Serial.print("Write degX = ");
