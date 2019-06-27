@@ -287,9 +287,10 @@ class Learner:
         print('learner' + 'sess initialize comp')
 
         with tf.device("/cpu:0"):
-
+            #saved networkweighではない？
             self.saver = tf.train.Saver(self.q_network_weights)
-
+            self.saver = tf.train.Saver(self.save_network_path)
+            
 
 
         # Load network
@@ -376,20 +377,20 @@ class Learner:
         #l_input = Input(shape=(4,84,84))
         #l_input = Input(shape=(14,))
 
-        l_input = Input(shape=(4,12,)) 
+        l_input = Input(shape=(4,2,)) 
         print('learner' + 'input shape define comp')
 
         fltna = Flatten()(l_input)
-        fltn = Dense(128, activation='relu', name="in_")(fltna)
+        fltn = Dense(64, activation='relu', name="in_")(fltna)
         print('learner' + 'dense in_ comp')
 
-        v = Dense(128, activation='relu', name="dense_v1_")(fltn)
+        v = Dense(64, activation='relu', name="dense_v1_")(fltn)
         print('learner' + 'dense_v1_ comp')
 
         v = Dense(1, name="dense_v2_")(v)
         print('learner' + 'dense_v2_ comp')
 
-        adv = Dense(128, activation='relu', name="dense_adv1_")(fltna)
+        adv = Dense(64, activation='relu', name="dense_adv1_")(fltna)
         print('learner' + 'dense_adv1_ comp')
 
         adv = Dense(self.num_actions, name="dense_adv2_")(adv)
@@ -485,11 +486,11 @@ class Learner:
 
             self.saver.restore(self.sess, checkpoint.model_checkpoint_path)
 
-            print('Successfully loaded: ' + checkpoint.model_checkpoint_path)
+            print('Successfully loaded atLearner: ' + checkpoint.model_checkpoint_path)
 
         else:
 
-            print('Training new network...')
+            print('Training new network atLearner...')
 
 
 
@@ -504,7 +505,6 @@ class Learner:
         if self.remote_memory.length() < self.initial_memory_size:
             #メモリが一定数溜まるまでココ
             print("Learner is Waiting... Replay memory have {} transitions".format(self.remote_memory.length()))
-
 
 
             while not self.queue.empty():
@@ -714,11 +714,11 @@ class Learner:
 
                 if True:
                     #original
-                    #save_path = self.saver.save(self.sess, self.save_network_path , global_step=(self.t))
-                    #print('Successfully saved: ' + save_path)
+                    save_path = self.saver.save(self.sess, self.save_network_path , global_step=(self.t))
+                    print('Successfully saved: ' + save_path)
 
                     #チェックポイントと一緒に移植したSave modelも実行する
-                    self.SaveModel(self.save_network_path)
+                    #self.SaveModel(self.save_network_path)
                 else:
                     #ちゃんと保存できてなかったらこっちを試す
                     json_string = model.to_json()
@@ -759,9 +759,9 @@ class bias(object):
         self.env_name = env_name
         self.width = 15
         self.height = 8
-        self.channel = 6
-        self.additionalChannel = 6
-        self.index_teacher = 5
+        self.channel = 1
+        self.additionalChannel = 1
+        self.index_teacher = 0
         self.field_all = []
         self.field = []
         self.test_fields = []
@@ -803,7 +803,7 @@ class bias(object):
 
         x = random.randint(0,self.width - 1)
         y = random.randint(0,self.height - 1)
-        # ch0~4
+        # ch0のみ
         self.currentTarget = []
         self.currentState = []
         self.currentState.append(x)
@@ -902,13 +902,9 @@ class bias(object):
         for i, x in enumerate(self.renderData):
             if i != 0:
                 ret += ' '
-            #ret += '['
             ret += ', '.join(['{}'.format(xx) for xx in x])
-            #ret += ', '.join(['{: s}'.format(xx) for xx in x])
-            #ret += ']'
             if i != n:
                 ret += '\n'
-        #ret += ']'
         return ret
 
 
@@ -969,18 +965,13 @@ class bias(object):
             return self.currentState, self.reward, self.done, dummy
 
         #ここで内部ステータスを更新する
-        nextState = np.zeros(14)
+        nextState = np.zeros(4)
         nextState[0] = tmpState[0]
         nextState[1] = tmpState[1]
-        nextState[2:8] = np.array(self.field[int(tmpState[0]),int(tmpState[1])][0:6])
+        nextState[2] = np.array(self.field[int(tmpState[0]),int(tmpState[1])][0])
 
         # 差分
-        nextState[8] = nextState[2] - tmpState[2]
-        nextState[9] = nextState[3] - tmpState[3]
-        nextState[10] = nextState[4] - tmpState[4]
-        nextState[11] = nextState[5] - tmpState[5]
-        nextState[12] = nextState[6] - tmpState[6]
-        nextState[13] = nextState[7] - tmpState[7]
+        nextState[3] = nextState[3] - tmpState[3]
 
         self.oldState = np.array(self.currentState)
         self.currentState = np.array(nextState)
@@ -995,17 +986,12 @@ class bias(object):
     def SetDebugDeg(self, x,y):
         debugState = np.array(self.currentState)
 
-        nextState = np.zeros(14)
+        nextState = np.zeros(4)
         nextState[0] = x
         nextState[1] = y
-        nextState[2:8] = np.array(self.field[int(x),int(y)][0:6])
+        nextState[2] = np.array(self.field[int(x),int(y)][0])
 
-        nextState[8] = nextState[2] - debugState[2]
-        nextState[9] = nextState[3] - debugState[3]
-        nextState[10] = nextState[4] - debugState[4]
-        nextState[11] = nextState[5] - debugState[5]
-        nextState[12] = nextState[6] - debugState[6]
-        nextState[13] = nextState[7] - debugState[7] 
+        nextState[3] = nextState[2] - debugState[2] 
 
         self.currentState = np.array(nextState)
 
@@ -1335,54 +1321,54 @@ class Actor:
         #4,12
         #ValueError: Dimensions must be equal, but are 6 and 3 for 'lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,3,6].
 
-    def build_network(self):
+    def build_network(self, sequential = False):
         #つまり、input shapeの順番はchannel last(None, データサイズ, 変数の種類数)が正しいのではないかと思います。
         #l_input = Input(shape=(4,84,84))
         #l_input = Input(shape=(14,))
 
-        l_input = Input(shape=(4,12,)) 
-        print('process actor' + str(self.num) + 'input shape define comp')
+        if sequential == False:
+            l_input = Input(shape=(4,2,)) 
+            print('learner' + 'input shape define comp')
 
-        fltna = Flatten()(l_input)
-        fltn = Dense(128, activation='relu', name="in")(fltna)
-        print('process actor' + str(self.num) + 'dense in_ comp')
+            fltna = Flatten()(l_input)
+            fltn = Dense(64, activation='relu', name="in_")(fltna)
+            print('learner' + 'dense in_ comp')
 
-        v = Dense(128, activation='relu', name="dense_v1")(fltn)
-        print('process actor' + str(self.num) + 'dense_v1 comp')
+            v = Dense(64, activation='relu', name="dense_v1_")(fltn)
+            print('learner' + 'dense_v1_ comp')
 
-        v = Dense(1, name="dense_v2")(v)
-        print('process actor' + str(self.num) + 'dense_v2 comp')
+            v = Dense(1, name="dense_v2_")(v)
+            print('learner' + 'dense_v2_ comp')
 
-        adv = Dense(128, activation='relu', name="dense_adv1")(fltna)
-        print('process actor' + str(self.num) + 'dense_adv1 comp')
+            adv = Dense(64, activation='relu', name="dense_adv1_")(fltna)
+            print('learner' + 'dense_adv1_ comp')
 
-        adv = Dense(self.num_actions, name="dense_adv2")(adv)
-        print('process actor' + str(self.num) + 'dense_adv2 comp')
+            adv = Dense(self.num_actions, name="dense_adv2_")(adv)
+            print('learner' + 'dense_adv2_ comp')
+            #print('learner' + 'dense_adv2_ comp',flush=True)
 
-        y = concatenate([v,adv])
-        print('process actor' + str(self.num) + 'concatenate comp')
-        
-        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        print(l_output)
-        print('process actor' + str(self.num) + 'Lambda comp')
-        # disable comma
-        #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions))(y)
-        model = Model(input=l_input,output=l_output)
-        print('process actor' + str(self.num) + 'model generate comp')
+            y = concatenate([v,adv])
+            print('learner' + 'concatenate comp')
 
-        #今までは、[None, self.state_size]でうまくいっていた
-        s = tf.placeholder(tf.float32, [None, 4,12])
-        print('process actor' + str(self.num) + 'define placeholder comp')
-        #s = tf.placeholder(tf.float32, [None, self.state_length, self.frame_width, self.frame_height])
-        q_values = model(s)
-        print('process actor' + str(self.num) + 'set placeholder comp')
+            l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
+            print(l_output)
+            print('process actor' + str(self.num) + 'Lambda comp')
+            # disable comma
+            #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions))(y)
+            model = Model(input=l_input,output=l_output)
+            print('process actor' + str(self.num) + 'model generate comp')
+
+            s = tf.placeholder(tf.float32, [None, 4,2])
+            print('process actor' + str(self.num) + 'define placeholder comp')
+            #s = tf.placeholder(tf.float32, [None, self.state_length, self.frame_width, self.frame_height])
+            q_values = model(s)
+            print('process actor' + str(self.num) + 'set placeholder comp')
+
+        else:
+            #未実装
+            tmp = []
 
         return s, q_values, model
-
-        #original
-        #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        #model = Model(input=l_input,output=l_output)
-        #s = tf.placeholder(tf.float32, [None, self.state_length, self.frame_width, self.frame_height])
 
 
 
@@ -1851,6 +1837,8 @@ class Agent:
         with tf.device("/cpu:0"):
             #コメントにはSaverがうまく動かないとの記載あり
             self.saver = tf.train.Saver(self.q_network_weights)
+            #パスが違うためこちらも試す
+            #self.saver = tf.train.Saver(self.save_network_path)
 
             #load model
             #json_string = q_network.to_json()
@@ -1908,6 +1896,33 @@ class Agent:
         if checkpoint and checkpoint.model_checkpoint_path:
             #この辺でエラー
             self.saver.restore(self.sess, checkpoint.model_checkpoint_path)
+            
+            #ロードの前にこれが出ているか確認する。
+            #＊checkoint
+            #＊linera.data-00000-of-00001
+            #＊linear.index
+            #＊linear.meta
+            
+            #パターン2
+            # TensorFlowのセッション
+            #sess = tf.Session()
+            # 訓練済みモデルのmetaファイルを読み込み
+            #saver = tf.train.import_meta_graph('linear.meta')
+            #saver.restore(sess,tf.train.latest_checkpoint('./'))
+
+
+            #dense_v1_など、agent時の読み込みと、保存時のパラーメータ名が異なる。
+            #checkPointは作成されていてもmodelが無い場合はエラーになる
+
+            #これが出たら、宣言前にリストアしようとしている可能性が高い
+            #ValueError: No variables to save
+
+            #パスが悪い可能性がある。model_checkpoint_pathは拡張子が".ckpt"になっているか？？
+            #saver.restore(sess, "model.ckpt")
+
+            #保存されたデータがあるかどうかをチェックする
+            #無ければckptはNoneになる。
+            #ckpt = tf.train.get_checkpoint_state('./'):
 
             print('Successfully loaded: ' + checkpoint.model_checkpoint_path)
 
@@ -1941,20 +1956,20 @@ class Agent:
         #l_input = Input(shape=(4,84,84))
         #l_input = Input(shape=(14,))
 
-        l_input = Input(shape=(4,12,)) 
+        l_input = Input(shape=(4,2,)) 
         print('learner' + 'input shape define comp')
 
         fltna = Flatten()(l_input)
-        fltn = Dense(128, activation='relu', name="in_")(fltna)
+        fltn = Dense(64, activation='relu', name="in_")(fltna)
         print('learner' + 'dense in_ comp')
 
-        v = Dense(128, activation='relu', name="dense_v1_")(fltn)
+        v = Dense(64, activation='relu', name="dense_v1_")(fltn)
         print('learner' + 'dense_v1_ comp')
 
         v = Dense(1, name="dense_v2_")(v)
         print('learner' + 'dense_v2_ comp')
 
-        adv = Dense(128, activation='relu', name="dense_adv1_")(fltna)
+        adv = Dense(64, activation='relu', name="dense_adv1_")(fltna)
         print('learner' + 'dense_adv1_ comp')
 
         adv = Dense(self.num_actions, name="dense_adv2_")(adv)
@@ -1972,7 +1987,7 @@ class Agent:
         model = Model(input=l_input,output=l_output)
         print('learner' + 'model generate comp')
 
-        s = tf.placeholder(tf.float32, [None, 4,12])
+        s = tf.placeholder(tf.float32, [None, 4,2])
         print('learner' + 'define placeholder comp')
         #s = tf.placeholder(tf.float32, [None, self.state_length, self.frame_width, self.frame_height])
         q_values = model(s)
