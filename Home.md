@@ -1,1012 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
-#learner start
-
-import os
-
-from envi import bias
-
-import random
-
-import numpy as np
-
-import tensorflow as tf
-
-from collections import deque
-
-from keras.models import Model
-
-from keras.layers import Conv2D, Flatten, Dense, Input, Lambda, concatenate
-
-from keras import backend as K
-
-import time
-
-from sumtree import SumTree
-
-
-
-
-
-class Memory:   # stored as ( s, a, r, s_ ) in SumTree
-
-    e = 0.0
-
-    a = 0.6
-
-
-
-    def __init__(self, capacity):
-
-        self.tree = SumTree(capacity)
-
-        self.max_p = 1
-
-
-
-    def _getPriority(self, error):
-
-        return (error + self.e) ** self.a
-
-
-
-    def length(self):
-
-        return self.tree.write
-
-
-
-    def add(self, sample, error):
-
-        p = self._getPriority(error)
-
-        self.tree.add(p, sample)
-
-
-
-    def add_p(self, p, sample):
-
-        self.tree.add(p, sample)
-
-
-
-    def sample(self, n):
-
-        batch = []
-
-        idx_batch = []
-
-        #セグメントをバッチサイズで決める
-        segment = self.tree.total() / n
-
-
-
-        for i in range(n):
-
-            a = segment * i
-
-            b = segment * (i + 1)
-
-
-
-            s = random.uniform(a, b)
-
-            (idx, p, data) = self.tree.get(s)
-
-            batch.append(data)
-
-            idx_batch.append(idx)
-
-
-
-        return batch, idx_batch
-
-
-
-    def update(self, idx, error):
-
-        p = self._getPriority(error)
-
-        if p > self.max_p:
-
-            self.max_p = p
-
-        self.tree.update(idx, p)
-
-
-
-    def update_batch(self, idx_batch, error_batch):
-
-        p_batch = self._getPriority(error_batch)
-
-        if np.max(p_batch) > self.max_p:
-
-            self.max_p = np.max(p_batch)
-
-        self.tree.update_batch(idx_batch, p_batch)
-
-
-
-
-
-
-
-
-
-
-
-class Learner:
-
-    def __init__(self,
-
-                 args,
-
-                 queues,
-
-                 sess,
-
-                 tData,
-
-                 vData,
-
-                 #target_update_interval=2500,
-                 target_update_interval=1000,
-
-                 # memory_remove_interval=100,
-                 memory_remove_interval=50,
-                 batch_size=512,
-
-                 lr=0.00025/4,
-
-                 save_interval=500,
-                 #save_interval=50000,
-
-                 print_interval=100,
-
-                 max_queue_no_added=2000
-
-                 ):
-
-
-
-        self.env_name = args.env_name
-
-        self.load = args.load
-
-        self.save_network_path = args.network_path
-
-        self.replay_memory_size = args.replay_memory_size
-
-        self.initial_memory_size = args.initial_memory_size
-
-        self.frame_width = args.frame_width
-
-        self.frame_height = args.frame_height
-
-        self.state_length = args.state_length
-
-        # self.n_step = args.n_step
-
-        # self.gamma = args.gamma
-
-        self.gamma_n = args.gamma**args.n_step
-
-        self.state_size = args.state_size
-
-        self.queue = queues[0]
-
-        self.param_queue = queues[1]
-
-        self.target_update_interval = target_update_interval
-
-        self.memory_remove_interval = memory_remove_interval
-
-        self.batch_size = batch_size
-
-        self.lr = lr
-
-        self.save_interval = save_interval
-
-        self.print_interval = print_interval
-
-        self.max_queue_no_added = max_queue_no_added
-
-        self.no_added_count = 0
-
-        self.step_limit = args.step_limit
-
-        self.remote_memory = Memory(self.replay_memory_size)
-
-        #tmp = bias()
-        #self.num_actions = tmp.make(tData, vData, args.env_name).action_space
-        self.num_actions = 5 #envi.make(args.env_name).action_space.n
-
-
-
-        self.t = 0
-
-        self.total_time = 0
-
-
-
-        self.queue_not_changed_count = 0
-
-
-
-        # Parameters used for summary
-
-        self.total_reward = 0
-
-        self.total_q_max = 0
-
-        self.total_loss = 0
-
-        self.duration = 0
-
-        self.episode = 0
-
-
-
-        self.start = 0
-
-        self.tData = tData
-        self.vData = vData
-
-        # with tf.device('/gpu:0'):
-        print('learner test state_size:' + str(self.state_size))
-        print('learner' + 'build m net start')
-        with tf.variable_scope("learner_parameters", reuse=True):
-            self.s, self.q_values, q_network = self.build_network()
-        print('learner' + 'build m net comp')
-
-        self.q_network_weights = self.bubble_sort_parameters(q_network.trainable_weights)
-        print('learner' + 'bubble sort m net comp')
-
-        # Create target network
-        print('learner' + 'build t net start')
-        with tf.variable_scope("learner_target_parameters", reuse=True):
-            self.st, self.target_q_values, self.target_network = self.build_network()
-        print('learner' + 'build t net comp')
-
-        self.target_network_weights = self.bubble_sort_parameters(self.target_network.trainable_weights)
-        print('learner' + 'bubble sort t net comp')
-
-        # Define target network update operation
-
-        self.update_target_network = [self.target_network_weights[i].assign(self.q_network_weights[i]) for i in range(len(self.target_network_weights))]
-        print('learner' + 'update t net comp')
-
-        # Define loss and gradient update operation
-        self.a, self.y, self.error_abs, self.loss, self.grad_update, self.gv, self.cl = self.build_training_op(self.q_network_weights)
-        print('learner' + 'loss and gradient op comp')
-
-        self.sess = sess
-
-        self.sess.run(tf.global_variables_initializer())
-        print('learner' + 'sess initialize comp')
-
-        with tf.device("/cpu:0"):
-            #saved networkweighではない？
-            self.saver = tf.train.Saver(self.q_network_weights)
-            self.saver = tf.train.Saver(self.save_network_path)
-            
-
-
-        # Load network
-
-        if self.load:
-            self.LoadModel(self.save_network_path)
-            
-            #読み込むだけではなくてコンパイルも必要か?
-            self.target_network.compile_model()
-
-            #チェックポイントでエラーになるため削除(6/7)
-            #self.load_network()
-
-        params = self.sess.run((self.q_network_weights, self.target_network_weights))
-
-        while not self.param_queue.full():
-
-            self.param_queue.put(params)
-
-        # Initialize target network
-
-        self.sess.run(self.update_target_network)
-
-
-    #移植
-    def CopyModel(self, model1, model2):
-        model1.saveModel(TEMP_MODEL_FILE_NAME)
-        model2.loadModel(TEMP_MODEL_FILE_NAME)
-
-
-    def LoadModel(self, filePath):
-        #既存モデルがあれば読み込む
-        if(os.path.exists(filePath)):
-            self.SimpleLoadModel(filePath)
-            #if(os.path.exists(STRONGEST_MODEL_NAME)):
-            #    strongestDualNet.loadModel(STRONGEST_MODEL_NAME)
-            #    print('LOAD MODEL2',flush=True)
-            #else:
-            #    strongestDualNet.loadModel(MODEL_FILE_NAME)
-            #    print('LOAD MODEL',flush=True)
-            print('LOAD MODEL complete',flush=True)
-        else:
-            # 初回は子機配布用にモデルファイルを作成しておく
-            print('LOAD MODEL not found',flush=True)
-            self.target_network.saveModel(filePath)
-            
-    #self."network"→build後のnetworkのこと。
-    def SimpleLoadModel(self, filePath):
-        del self.target_network.model
-        self.target_network.model = load_model(fileName)
-
-    def SaveModel(self, filePath):
-        self.target_network.model.save(fileName)
-
-
-    def bubble_sort_parameters(self, arr):
-
-        change = True
-
-        while change:
-
-            change = False
-
-            for i in range(len(arr) - 1):
-
-                if arr[i].name > arr[i + 1].name:
-
-                    arr[i], arr[i + 1] = arr[i + 1], arr[i]
-
-                    change = True
-
-        return arr
-
-        #tensorflow.python.framework.errors_impl.InvalidArgumentError: 
-        #1,4,12
-        #ValueError：Dimensions must be equal, but are 4 and 0 for 'lambda_1/add' (op: 'Add') with input shapes: [?,4,6,1], [?,0,4,6].
-        #12,4,
-        #ValueError: Dimensions must be equal, but are 6 and 11 for 'learner_parameters/lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,11,6].
-        #4,12
-        #ValueError: Dimensions must be equal, but are 6 and 3 for 'lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,3,6].
-
-    def build_network(self):
-        #つまり、input shapeの順番はchannel last(None, データサイズ, 変数の種類数)が正しいのではないかと思います。
-        #l_input = Input(shape=(4,84,84))
-        #l_input = Input(shape=(14,))
-
-        l_input = Input(shape=(4,2,)) 
-        print('learner' + 'input shape define comp')
-
-        fltna = Flatten()(l_input)
-        fltn = Dense(64, activation='relu', name="in_")(fltna)
-        print('learner' + 'dense in_ comp')
-
-        v = Dense(64, activation='relu', name="dense_v1_")(fltn)
-        print('learner' + 'dense_v1_ comp')
-
-        v = Dense(1, name="dense_v2_")(v)
-        print('learner' + 'dense_v2_ comp')
-
-        adv = Dense(64, activation='relu', name="dense_adv1_")(fltna)
-        print('learner' + 'dense_adv1_ comp')
-
-        adv = Dense(self.num_actions, name="dense_adv2_")(adv)
-        print('learner' + 'dense_adv2_ comp')
-        #print('learner' + 'dense_adv2_ comp',flush=True)
-
-        y = concatenate([v,adv])
-        print('learner' + 'concatenate comp')
-
-        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        print(l_output)
-        print('learner' + 'Lambda comp')
-        # disable comma
-        #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions))(y)
-        model = Model(input=l_input,output=l_output)
-        print('learner' + 'model generate comp')
-
-        s = tf.placeholder(tf.float32, [None, 4,12])
-        print('learner' + 'define placeholder comp')
-        #s = tf.placeholder(tf.float32, [None, self.state_length, self.frame_width, self.frame_height])
-        q_values = model(s)
-        print('learner' + 'set placeholder comp')
-
-        return s, q_values, model
-
-
-
-    def huber_loss(self, x, delta=1.0):
-
-        return tf.where(
-
-            tf.abs(x) < delta,
-
-            tf.square(x) * 0.5,
-
-            delta * (tf.abs(x) - 0.5 * delta)
-
-        )
-
-
-
-
-
-    def build_training_op(self, q_network_weights):
-
-        a = tf.placeholder(tf.int64, [None])
-
-        y = tf.placeholder(tf.float32, [None])
-
-        #w = tf.placeholder(tf.float32, [None])
-
-
-
-        # Convert action to one hot vector. shape=(BATCH_SIZE, num_actions)
-
-        a_one_hot = tf.one_hot(a, self.num_actions, 1.0, 0.0)
-
-        # shape = (BATCH_SIZE,)
-
-        q_value = tf.reduce_sum(tf.multiply(self.q_values, a_one_hot), reduction_indices=1)
-
-
-
-        # Clip the error, the loss is quadratic when the error is in (-1, 1), and linear outside of that region
-
-        td_error = tf.stop_gradient(y) - q_value
-
-        errors = self.huber_loss(td_error)
-
-        loss = tf.reduce_mean(errors)
-
-
-
-        optimizer = tf.train.RMSPropOptimizer(self.lr, decay=0.95, epsilon=1.5e-7, centered=True)
-
-        grads_and_vars = optimizer.compute_gradients(loss, var_list=q_network_weights)
-
-        capped_gvs = [(grad if grad is None else tf.clip_by_norm(grad, clip_norm=40), var) for grad, var in grads_and_vars]
-
-        grad_update = optimizer.apply_gradients(capped_gvs)
-
-
-
-        return a, y, tf.abs(td_error), loss, grad_update ,grads_and_vars, capped_gvs
-
-
-
-    def load_network(self):
-
-        checkpoint = tf.train.get_checkpoint_state(self.save_network_path)
-
-        if checkpoint and checkpoint.model_checkpoint_path:
-
-            self.saver.restore(self.sess, checkpoint.model_checkpoint_path)
-
-            print('Successfully loaded atLearner: ' + checkpoint.model_checkpoint_path)
-
-        else:
-
-            print('Training new network atLearner...')
-
-
-
-
-
-
-
-    def run(self):#, server):
-
-
-        
-        if self.remote_memory.length() < self.initial_memory_size:
-            #メモリが一定数溜まるまでココ
-            print("Learner is Waiting... Replay memory have {} transitions".format(self.remote_memory.length()))
-
-
-            while not self.queue.empty():
-                #キュー(td_err)に何か入ってれば取り出す
-                t_error = self.queue.get()
-
-                for i in range(len(t_error[0])):
-                    #リモートメモリ(優先度木)に追加する
-                    self.remote_memory.add(t_error[0][i], t_error[1][i])
-
-
-
-            if not self.param_queue.full():
-                #フルになるまで再帰呼び出し
-                params = self.sess.run((self.q_network_weights, self.target_network_weights))
-                
-                while not self.param_queue.full():
-                    #満タンじゃなくなるまで取り出し
-                    self.param_queue.put(params)
-
-
-
-            time.sleep(4)
-
-            return self.run()
-
-
-
-        print("Learner Starts!")
-        #queue add数 < 2000
-        while self.no_added_count < self.max_queue_no_added:
-
-            start = time.time()
-
-
-
-            state_batch = []
-
-            action_batch = []
-
-            reward_batch = []
-
-            next_state_batch = []
-
-            terminal_batch = []
-
-            w_batch = []
-
-
-
-
-
-            if self.queue.empty():
-
-                self.no_added_count += 1
-
-            else:
-
-                self.no_added_count = 0
-
-                while not self.queue.empty():
-
-                    t_error = self.queue.get()
-
-                    for i in range(len(t_error[0])):
-
-                        self.remote_memory.add(t_error[0][i], t_error[1][i])
-
-
-
-            if not self.param_queue.full():
-
-                params = self.sess.run((self.q_network_weights, self.target_network_weights))
-
-                while not self.param_queue.full():
-
-                    self.param_queue.put(params)
-
-
-
-
-
-            minibatch, idx_batch = self.remote_memory.sample(self.batch_size)
-
-
-            #バッチデータ生成
-            for data in minibatch:
-
-                state_batch.append(data[0])
-
-                action_batch.append(data[1])
-
-                reward_batch.append(data[2])
-
-                #shape = (BATCH_SIZE, 4, 32, 32)
-
-                next_state_batch.append(data[3])
-
-                terminal_batch.append(data[4])
-
-
-                self.total_q_max += np.max(self.q_values.eval(feed_dict={self.s: [np.float32(data[0])]},session=self.sess))
-
-
-
-            # Convert True to 1, False to 0
-
-            terminal_batch = np.array(terminal_batch) + 0
-
-            # shape = (BATCH_SIZE, num_actions)
-            target_q_values_batch = self.target_q_values.eval(feed_dict={self.st: np.float32(np.array(next_state_batch))}, session=self.sess)
-
-            # DDQN
-            actions = np.argmax(self.q_values.eval(feed_dict={self.s: np.float32(np.array(next_state_batch))}, session=self.sess), axis=1)
-
-            target_q_values_batch = np.array([target_q_values_batch[i][action] for i, action in enumerate(actions)])
-
-            # shape = (BATCH_SIZE,)
-
-            y_batch = reward_batch + (1 - terminal_batch) * self.gamma_n * target_q_values_batch
-
-
-
-
-
-            error_batch = self.error_abs.eval(feed_dict={
-                self.s: np.float32(np.array(state_batch)),
-
-                self.a: action_batch,
-
-                self.y: y_batch
-
-            }, session=self.sess)
-
-
-
-
-
-            loss, _ = self.sess.run([self.loss, self.grad_update], feed_dict={
-                self.s: np.float32(np.array(state_batch)),
-
-                self.a: action_batch,
-
-                self.y: y_batch
-
-                #self.w: w_batch
-
-            })
-
-            self.total_loss += loss
-
-            self.total_time += time.time() - start
-
-
-
-            # Memory update
-
-            [self.remote_memory.update(idx_batch[i],error_batch[i]) for i in range(len(idx_batch))]
-
-
-
-            self.t += 1
-
-
-
-            if self.t % self.print_interval == 0:
-
-                text_l = 'AVERAGE LOSS: {0:.5F} / AVG_MAX_Q: {1:2.4F} / LEARN PER SECOND: {2:.1F} / NUM LEARN: {3:5d}'.format(
-
-                    self.total_loss/self.print_interval, self.total_q_max/(self.print_interval*self.batch_size), self.print_interval/self.total_time, self.t)
-
-                print(text_l)
-
-                with open(self.env_name+'_output.txt','a') as f:
-
-                    f.write(text_l+"\n")
-
-                #print("Average Loss: ", self.total_loss/PRINT_LOSS_INTERVAL, " / Learn Per Second: ", PRINT_LOSS_INTERVAL/self.total_time, " / AVG_MAX_Q", self.total_q_max/(PRINT_LOSS_INTERVAL*BATCH_SIZE))
-
-                self.total_loss = 0
-
-                self.total_time = 0
-
-                self.total_q_max = 0
-
-
-
-            # Remove excess memory
-
-            # if self.t % self.memory_remove_interval == 0 and self.remote_memory.length() > self.replay_memory_size:
-
-            #     self.remote_memory.remove()
-
-
-
-            # Update target network
-
-            if self.t % self.target_update_interval == 0:
-
-                self.sess.run(self.update_target_network)
-
-
-
-            # Save network
-
-            if self.t % self.save_interval == 0:
-
-                if True:
-                    #original
-                    save_path = self.saver.save(self.sess, self.save_network_path , global_step=(self.t))
-                    print('Successfully saved: ' + save_path)
-
-                    #チェックポイントと一緒に移植したSave modelも実行する
-                    #self.SaveModel(self.save_network_path)
-                else:
-                    #ちゃんと保存できてなかったらこっちを試す
-                    json_string = model.to_json()
-                    open(self.save_network_path + 'learner.json', 'w').write(json_string)
-
-                    #save weight
-                    model.save_weights(self.save_network_path + 'learner.h5')
-
-
-        print("The Learning is Over.")
-
-        time.sleep(0.5)
-
-
-# learner EOF
-
-
-
-
-
-
-
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-#env start
-
-from PIL import Image
-import os
-import sys
-import random
-import numpy as np
-import matplotlib.pyplot as plt
-
-class bias(object):
-    def make(self, tData, vData, env_name=""):
-        self.env_name = env_name
-        self.width = 15
-        self.height = 8
-        self.channel = 1
-        self.additionalChannel = 1
-        self.index_teacher = 0
-        self.field_all = []
-        self.field = []
-        self.test_fields = []
-        self.renderData = []
-        self.reward = 0
-        self.done = False
-        self.action_space = 5
-
-        self.currentState = []
-        self.threshold = 0.995
-        self.currentMax = 0
-        self.currentTarget = []
-        self.oldState = []
-        self.is_overRange = False
-        
-        self.reward_out_range = -1
-        self.reward_continue = 0
-        self.reward_complete = 1
-        self.history = []
-
-        self.field_all = np.array(tData) #np.reshape(npx,[-1,self.width,self.height,self.channel])
-        self.test_fields = np.array(vData) #np.reshape(npx_test,[-1,self.width,self.height,self.channel])
-
-        self.reset()
-
-        return self
-
-    def reset(self,isTest=False):
-        self.is_overRange = False
-        self.done = False
-        self.history = []
-
-        if isTest == True:
-            self.field = np.array(self.test_fields[random.randint(0,len(self.test_fields) - 1)])
-        else:
-            index = random.randint(0,len(self.field_all) - 1)
-            #print('selectedIndex:' + str(index))
-            self.field = np.array(self.field_all[index])
-
-        x = random.randint(0,self.width - 1)
-        y = random.randint(0,self.height - 1)
-        # ch0のみ
-        self.currentTarget = []
-        self.currentState = []
-        self.currentState.append(x)
-        self.currentState.append(y)
-        
-        for i in self.field[x,y]:
-            self.currentState.append(i)
-
-        #前回との差分を追加(centerも入れる。)
-        for j in range(self.additionalChannel):
-            self.currentState.append(0)
-        self.oldState = np.array(self.currentState)
-
-        #thresholdの設定
-        self.set_threashold()
-
-        return self.currentState
-
-
-    def set_threashold(self, point=None):
-        #全行表示する場合
-        #np.set_printoptions(threshold=np.inf)
-
-        disp = []
-        tmpMax = 0.0
-        self.currentMax = 0.0
-        for y in range(self.height):
-            x_list = []
-            for x in range(self.width):
-                x_list.append(self.field[x,y,self.index_teacher])
-            tmpMax = max(x_list)
-            if tmpMax > self.currentMax:
-                self.currentMax = tmpMax
-
-        self.threshold = self.currentMax * 0.995
-
-        #set targetList
-        for y in range(self.height):
-            x_list = []
-            for x in range(self.width):
-                a = self.field[x,y,self.channel - 1]
-                if self.field[x,y,self.channel - 1] > self.threshold:
-                    x_list.append([x,y])
-            self.currentTarget.extend(x_list)
-
-
-
-    def render(self,episode, step, filePath='', number=0):
-        np.set_printoptions(threshold=np.inf,suppress=True)
-
-        self.renderData = np.array([['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□']])
-
-        copy_currentTarget = []
-
-        for copy_currentTarget in self.currentTarget:
-            self.renderData[int(copy_currentTarget[0]),int(copy_currentTarget[1])] = '■'
-
-        copy_history = []
-        for copy_history in self.history:
-            self.renderData[int(copy_history[0]),int(copy_history[1])] = copy_history[2]
-
-        if self.renderData[int(self.currentState[0]),int(self.currentState[1])] == '■':
-            self.renderData[int(self.currentState[0]),int(self.currentState[1])] = '◎'
-        else:
-            self.renderData[int(self.currentState[0]),int(self.currentState[1])] = '○'
-
-        with open(filePath,'a') as f:
-            f.write('actNumber:' + str(number) + ',episode:' + str(episode) + ',step:' + str(step) + '\n')
-            f.write(str(self.renderData) + '\n')
-
-        np.set_printoptions(threshold=1000,suppress=True)
-
-        return self.get_renderData()
-
-    def get_renderData(self):
-        return self.format_array()
-
-
-    def format_array(self):
-        n = len(self.renderData) - 1
-        ret = "FIELD_DATA_,"
-        for i, x in enumerate(self.renderData):
-            if i != 0:
-                ret += ' '
-            ret += ', '.join(['{}'.format(xx) for xx in x])
-            if i != n:
-                ret += '\n'
-        return ret
-
-
-
-    def get_reward(self):
-        reward = self.reward_continue
-        is_completed = False
-
-        #xとyを足すから+2
-        if self.currentState[self.index_teacher + 2] > self.threshold:
-            reward = self.reward_complete
-            is_completed = True
-
-        return reward, is_completed
-
-
-
-    def step(self, act):
-        tmpState = np.array(self.currentState)
-        dummy = 0
-
-        if self.is_overRange == True:
-            # print('out of range old')
-            self.reward = self.reward_out_range
-            self.done = True
-            return self.currentState, self.reward, self.done, dummy
-        
-        # range 判定必須
-        if act == 0:
-            tmp = [tmpState[0],tmpState[1],"↓"]
-            self.history.append(tmp)
-            tmpState[0] += 1
-
-        elif act == 1:
-            tmp = [tmpState[0],tmpState[1],"↑"]
-            self.history.append(tmp)
-            tmpState[0] -= 1
-        elif act == 2:
-            tmp = [tmpState[0],tmpState[1],"→"]
-            self.history.append(tmp)
-            tmpState[1] += 1
-        elif act == 3:
-            tmp = [tmpState[0],tmpState[1],"←"]
-            self.history.append(tmp)
-            tmpState[1] -= 1
-        elif act == 4:
-            tmpState[0] += 0
-            tmpState[1] += 0
-
-        # update後の値 0 < x < width , 0 < y < height
-        if tmpState[0] <= (self.width-1) and tmpState[0] >= 0 and tmpState[1] <= (self.height-1) and tmpState[1] >= 0:
-            self.is_overRange = False
-        else:
-            # print('out of range')
-            self.is_overRange = True
-            self.reward = self.reward_out_range
-            self.done = True
-            return self.currentState, self.reward, self.done, dummy
-
-        #ここで内部ステータスを更新する
-        nextState = np.zeros(4)
-        nextState[0] = tmpState[0]
-        nextState[1] = tmpState[1]
-        nextState[2] = np.array(self.field[int(tmpState[0]),int(tmpState[1])][0])
-
-        # 差分
-        nextState[3] = nextState[3] - tmpState[3]
-
-        self.oldState = np.array(self.currentState)
-        self.currentState = np.array(nextState)
-
-        self.reward, self.done = self.get_reward()
-
-        #例えば (0~12まで) self.currentState[:13], self.reward, self.done
-        return self.currentState, self.reward, self.done, dummy
-
-
-    #train中のそれぞれのactパラメータ確認用
-    def SetDebugDeg(self, x,y):
-        debugState = np.array(self.currentState)
-
-        nextState = np.zeros(4)
-        nextState[0] = x
-        nextState[1] = y
-        nextState[2] = np.array(self.field[int(x),int(y)][0])
-
-        nextState[3] = nextState[2] - debugState[2] 
-
-        self.currentState = np.array(nextState)
-
-        self.reward, self.done = self.get_reward()
-
-        #例えば (0~12まで) self.currentState[:13], self.reward, self.done
-        return self.currentState, self.reward, self.done, dummy
-#env EOF
-
-
-
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
 #act start
 
 from envi import bias
@@ -1678,14 +672,14 @@ class Actor:
             elapsed = time.time() - start
 
 
+            if i % eps_per_render == 0:
+                text = 'EPISODE: {0:6d} / ACTOR: {1:3d} / TOTAL_STEPS: {2:8d} / STEPS: {3:5d} / EPSILON: {4:.5f} / TOTAL_REWARD: {5:3.0f} / MAX_Q_AVG: {6:2.4f} / STEPS_PER_SECOND: {7:.1f}'.format(
 
-            text = 'EPISODE: {0:6d} / ACTOR: {1:3d} / TOTAL_STEPS: {2:8d} / STEPS: {3:5d} / EPSILON: {4:.5f} / TOTAL_REWARD: {5:3.0f} / MAX_Q_AVG: {6:2.4f} / STEPS_PER_SECOND: {7:.1f}'.format(
+                    self.episode + 1, self.num, self.t, self.duration, self.epsilon,
 
-                self.episode + 1, self.num, self.t, self.duration, self.epsilon,
+                    self.total_reward, self.total_q_max / float(self.duration),
 
-                self.total_reward, self.total_q_max / float(self.duration),
-
-                self.duration/elapsed)
+                    self.duration/elapsed)
 
 
             print(text)
@@ -1715,6 +709,742 @@ class Actor:
 
 # act EOF
 
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+#learner start
+
+import os
+
+from envi import bias
+
+import random
+
+import numpy as np
+
+import tensorflow as tf
+
+from collections import deque
+
+from keras.models import Model
+
+from keras.layers import Conv2D, Flatten, Dense, Input, Lambda, concatenate
+
+from keras import backend as K
+
+import time
+
+from sumtree import SumTree
+
+
+
+
+
+class Memory:   # stored as ( s, a, r, s_ ) in SumTree
+
+    e = 0.0
+
+    a = 0.6
+
+
+
+    def __init__(self, capacity):
+
+        self.tree = SumTree(capacity)
+
+        self.max_p = 1
+
+
+
+    def _getPriority(self, error):
+
+        return (error + self.e) ** self.a
+
+
+
+    def length(self):
+
+        return self.tree.write
+
+
+
+    def add(self, sample, error):
+
+        p = self._getPriority(error)
+
+        self.tree.add(p, sample)
+
+
+
+    def add_p(self, p, sample):
+
+        self.tree.add(p, sample)
+
+
+
+    def sample(self, n):
+
+        batch = []
+
+        idx_batch = []
+
+        #セグメントをバッチサイズで決める
+        segment = self.tree.total() / n
+
+
+
+        for i in range(n):
+
+            a = segment * i
+
+            b = segment * (i + 1)
+
+
+
+            s = random.uniform(a, b)
+
+            (idx, p, data) = self.tree.get(s)
+
+            batch.append(data)
+
+            idx_batch.append(idx)
+
+
+
+        return batch, idx_batch
+
+
+
+    def update(self, idx, error):
+
+        p = self._getPriority(error)
+
+        if p > self.max_p:
+
+            self.max_p = p
+
+        self.tree.update(idx, p)
+
+
+
+    def update_batch(self, idx_batch, error_batch):
+
+        p_batch = self._getPriority(error_batch)
+
+        if np.max(p_batch) > self.max_p:
+
+            self.max_p = np.max(p_batch)
+
+        self.tree.update_batch(idx_batch, p_batch)
+
+
+
+
+
+
+
+
+
+
+
+class Learner:
+
+    def __init__(self,
+
+                 args,
+
+                 queues,
+
+                 sess,
+
+                 tData,
+
+                 vData,
+
+                 #target_update_interval=2500,
+                 target_update_interval=1000,
+
+                 # memory_remove_interval=100,
+                 memory_remove_interval=50,
+                 batch_size=512,
+
+                 lr=0.00025/4,
+
+                 save_interval=500,
+                 #save_interval=50000,
+
+                 print_interval=100,
+
+                 max_queue_no_added=2000
+
+                 ):
+
+
+
+        self.env_name = args.env_name
+
+        self.load = args.load
+
+        self.save_network_path = args.network_path
+
+        self.replay_memory_size = args.replay_memory_size
+
+        self.initial_memory_size = args.initial_memory_size
+
+        self.frame_width = args.frame_width
+
+        self.frame_height = args.frame_height
+
+        self.state_length = args.state_length
+
+        # self.n_step = args.n_step
+
+        # self.gamma = args.gamma
+
+        self.gamma_n = args.gamma**args.n_step
+
+        self.state_size = args.state_size
+
+        self.queue = queues[0]
+
+        self.param_queue = queues[1]
+
+        self.target_update_interval = target_update_interval
+
+        self.memory_remove_interval = memory_remove_interval
+
+        self.batch_size = batch_size
+
+        self.lr = lr
+
+        self.save_interval = save_interval
+
+        self.print_interval = print_interval
+
+        self.max_queue_no_added = max_queue_no_added
+
+        self.no_added_count = 0
+
+        self.step_limit = args.step_limit
+
+        self.remote_memory = Memory(self.replay_memory_size)
+
+        #tmp = bias()
+        #self.num_actions = tmp.make(tData, vData, args.env_name).action_space
+        self.num_actions = 5 #envi.make(args.env_name).action_space.n
+
+
+
+        self.t = 0
+
+        self.total_time = 0
+
+
+
+        self.queue_not_changed_count = 0
+
+
+
+        # Parameters used for summary
+
+        self.total_reward = 0
+
+        self.total_q_max = 0
+
+        self.total_loss = 0
+
+        self.duration = 0
+
+        self.episode = 0
+
+
+
+        self.start = 0
+
+        self.tData = tData
+        self.vData = vData
+
+        # with tf.device('/gpu:0'):
+        print('learner test state_size:' + str(self.state_size))
+        print('learner' + 'build m net start')
+        with tf.variable_scope("learner_parameters", reuse=True):
+            self.s, self.q_values, q_network = self.build_network()
+        print('learner' + 'build m net comp')
+
+        self.q_network_weights = self.bubble_sort_parameters(q_network.trainable_weights)
+        print('learner' + 'bubble sort m net comp')
+
+        # Create target network
+        print('learner' + 'build t net start')
+        with tf.variable_scope("learner_target_parameters", reuse=True):
+            self.st, self.target_q_values, self.target_network = self.build_network()
+        print('learner' + 'build t net comp')
+
+        self.target_network_weights = self.bubble_sort_parameters(self.target_network.trainable_weights)
+        print('learner' + 'bubble sort t net comp')
+
+        # Define target network update operation
+
+        self.update_target_network = [self.target_network_weights[i].assign(self.q_network_weights[i]) for i in range(len(self.target_network_weights))]
+        print('learner' + 'update t net comp')
+
+        # Define loss and gradient update operation
+        self.a, self.y, self.error_abs, self.loss, self.grad_update, self.gv, self.cl = self.build_training_op(self.q_network_weights)
+        print('learner' + 'loss and gradient op comp')
+
+        self.sess = sess
+
+        self.sess.run(tf.global_variables_initializer())
+        print('learner' + 'sess initialize comp')
+
+        with tf.device("/cpu:0"):
+            #saved networkweighではない？
+            self.saver = tf.train.Saver(self.q_network_weights)
+            #self.saver = tf.train.Saver(self.save_network_path)
+            
+
+
+        # Load network
+
+        if self.load:
+            self.LoadModel(self.save_network_path)
+            
+            #読み込むだけではなくてコンパイルも必要か?
+            self.target_network.compile_model()
+
+            #チェックポイントでエラーになるため削除(6/7)
+            #self.load_network()
+
+        params = self.sess.run((self.q_network_weights, self.target_network_weights))
+
+        while not self.param_queue.full():
+
+            self.param_queue.put(params)
+
+        # Initialize target network
+
+        self.sess.run(self.update_target_network)
+
+
+    #移植
+    def CopyModel(self, model1, model2):
+        model1.saveModel(TEMP_MODEL_FILE_NAME)
+        model2.loadModel(TEMP_MODEL_FILE_NAME)
+
+
+    def LoadModel(self, filePath):
+        #既存モデルがあれば読み込む
+        if(os.path.exists(filePath)):
+            self.SimpleLoadModel(filePath)
+            #if(os.path.exists(STRONGEST_MODEL_NAME)):
+            #    strongestDualNet.loadModel(STRONGEST_MODEL_NAME)
+            #    print('LOAD MODEL2',flush=True)
+            #else:
+            #    strongestDualNet.loadModel(MODEL_FILE_NAME)
+            #    print('LOAD MODEL',flush=True)
+            print('LOAD MODEL complete',flush=True)
+        else:
+            # 初回は子機配布用にモデルファイルを作成しておく
+            print('LOAD MODEL not found',flush=True)
+            self.target_network.saveModel(filePath)
+            
+    #self."network"→build後のnetworkのこと。
+    def SimpleLoadModel(self, filePath):
+        del self.target_network.model
+        self.target_network.model = load_model(fileName)
+
+    def SaveModel(self, filePath):
+        self.target_network.model.save(fileName)
+
+
+    def bubble_sort_parameters(self, arr):
+
+        change = True
+
+        while change:
+
+            change = False
+
+            for i in range(len(arr) - 1):
+
+                if arr[i].name > arr[i + 1].name:
+
+                    arr[i], arr[i + 1] = arr[i + 1], arr[i]
+
+                    change = True
+
+        return arr
+
+        #tensorflow.python.framework.errors_impl.InvalidArgumentError: 
+        #1,4,12
+        #ValueError：Dimensions must be equal, but are 4 and 0 for 'lambda_1/add' (op: 'Add') with input shapes: [?,4,6,1], [?,0,4,6].
+        #12,4,
+        #ValueError: Dimensions must be equal, but are 6 and 11 for 'learner_parameters/lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,11,6].
+        #4,12
+        #ValueError: Dimensions must be equal, but are 6 and 3 for 'lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,3,6].
+
+    def build_network(self):
+        #つまり、input shapeの順番はchannel last(None, データサイズ, 変数の種類数)が正しいのではないかと思います。
+        #l_input = Input(shape=(4,84,84))
+        #l_input = Input(shape=(14,))
+
+        l_input = Input(shape=(4,2,)) 
+        print('learner' + 'input shape define comp')
+
+        fltna = Flatten()(l_input)
+        fltn = Dense(64, activation='relu', name="in_")(fltna)
+        print('learner' + 'dense in_ comp')
+
+        v = Dense(64, activation='relu', name="dense_v1_")(fltn)
+        print('learner' + 'dense_v1_ comp')
+
+        v = Dense(1, name="dense_v2_")(v)
+        print('learner' + 'dense_v2_ comp')
+
+        adv = Dense(64, activation='relu', name="dense_adv1_")(fltna)
+        print('learner' + 'dense_adv1_ comp')
+
+        adv = Dense(self.num_actions, name="dense_adv2_")(adv)
+        print('learner' + 'dense_adv2_ comp')
+        #print('learner' + 'dense_adv2_ comp',flush=True)
+
+        y = concatenate([v,adv])
+        print('learner' + 'concatenate comp')
+
+        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
+        print(l_output)
+        print('learner' + 'Lambda comp')
+        # disable comma
+        #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions))(y)
+        model = Model(input=l_input,output=l_output)
+        print('learner' + 'model generate comp')
+
+        s = tf.placeholder(tf.float32, [None, 4,2])
+        print('learner' + 'define placeholder comp')
+        #s = tf.placeholder(tf.float32, [None, self.state_length, self.frame_width, self.frame_height])
+        q_values = model(s)
+        print('learner' + 'set placeholder comp')
+
+        return s, q_values, model
+
+
+
+    def huber_loss(self, x, delta=1.0):
+
+        return tf.where(
+
+            tf.abs(x) < delta,
+
+            tf.square(x) * 0.5,
+
+            delta * (tf.abs(x) - 0.5 * delta)
+
+        )
+
+
+
+
+
+    def build_training_op(self, q_network_weights):
+
+        a = tf.placeholder(tf.int64, [None])
+
+        y = tf.placeholder(tf.float32, [None])
+
+        #w = tf.placeholder(tf.float32, [None])
+
+
+
+        # Convert action to one hot vector. shape=(BATCH_SIZE, num_actions)
+
+        a_one_hot = tf.one_hot(a, self.num_actions, 1.0, 0.0)
+
+        # shape = (BATCH_SIZE,)
+
+        q_value = tf.reduce_sum(tf.multiply(self.q_values, a_one_hot), reduction_indices=1)
+
+
+
+        # Clip the error, the loss is quadratic when the error is in (-1, 1), and linear outside of that region
+
+        td_error = tf.stop_gradient(y) - q_value
+
+        errors = self.huber_loss(td_error)
+
+        loss = tf.reduce_mean(errors)
+
+
+
+        optimizer = tf.train.RMSPropOptimizer(self.lr, decay=0.95, epsilon=1.5e-7, centered=True)
+
+        grads_and_vars = optimizer.compute_gradients(loss, var_list=q_network_weights)
+
+        capped_gvs = [(grad if grad is None else tf.clip_by_norm(grad, clip_norm=40), var) for grad, var in grads_and_vars]
+
+        grad_update = optimizer.apply_gradients(capped_gvs)
+
+
+
+        return a, y, tf.abs(td_error), loss, grad_update ,grads_and_vars, capped_gvs
+
+
+
+    def load_network(self):
+
+        checkpoint = tf.train.get_checkpoint_state(self.save_network_path)
+
+        if checkpoint and checkpoint.model_checkpoint_path:
+
+            self.saver.restore(self.sess, checkpoint.model_checkpoint_path)
+
+            print('Successfully loaded atLearner: ' + checkpoint.model_checkpoint_path)
+
+        else:
+
+            print('Training new network atLearner...')
+
+
+
+
+
+
+
+    def run(self):#, server):
+
+
+        
+        if self.remote_memory.length() < self.initial_memory_size:
+            #メモリが一定数溜まるまでココ
+            print("Learner is Waiting... Replay memory have {} transitions".format(self.remote_memory.length()))
+
+
+            while not self.queue.empty():
+                #キュー(td_err)に何か入ってれば取り出す
+                t_error = self.queue.get()
+
+                for i in range(len(t_error[0])):
+                    #リモートメモリ(優先度木)に追加する
+                    self.remote_memory.add(t_error[0][i], t_error[1][i])
+
+
+
+            if not self.param_queue.full():
+                #フルになるまで再帰呼び出し
+                params = self.sess.run((self.q_network_weights, self.target_network_weights))
+                
+                while not self.param_queue.full():
+                    #満タンじゃなくなるまで取り出し
+                    self.param_queue.put(params)
+
+
+
+            time.sleep(4)
+
+            return self.run()
+
+
+
+        print("Learner Starts!")
+        #queue add数 < 2000
+        while self.no_added_count < self.max_queue_no_added:
+
+            start = time.time()
+
+
+
+            state_batch = []
+
+            action_batch = []
+
+            reward_batch = []
+
+            next_state_batch = []
+
+            terminal_batch = []
+
+            w_batch = []
+
+
+
+
+
+            if self.queue.empty():
+
+                self.no_added_count += 1
+
+            else:
+
+                self.no_added_count = 0
+
+                while not self.queue.empty():
+
+                    t_error = self.queue.get()
+
+                    for i in range(len(t_error[0])):
+
+                        self.remote_memory.add(t_error[0][i], t_error[1][i])
+
+
+
+            if not self.param_queue.full():
+
+                params = self.sess.run((self.q_network_weights, self.target_network_weights))
+
+                while not self.param_queue.full():
+
+                    self.param_queue.put(params)
+
+
+
+
+
+            minibatch, idx_batch = self.remote_memory.sample(self.batch_size)
+
+
+            #バッチデータ生成
+            for data in minibatch:
+
+                state_batch.append(data[0])
+
+                action_batch.append(data[1])
+
+                reward_batch.append(data[2])
+
+                #shape = (BATCH_SIZE, 4, 32, 32)
+
+                next_state_batch.append(data[3])
+
+                terminal_batch.append(data[4])
+
+
+                self.total_q_max += np.max(self.q_values.eval(feed_dict={self.s: [np.float32(data[0])]},session=self.sess))
+
+
+
+            # Convert True to 1, False to 0
+
+            terminal_batch = np.array(terminal_batch) + 0
+
+            # shape = (BATCH_SIZE, num_actions)
+            target_q_values_batch = self.target_q_values.eval(feed_dict={self.st: np.float32(np.array(next_state_batch))}, session=self.sess)
+
+            # DDQN
+            actions = np.argmax(self.q_values.eval(feed_dict={self.s: np.float32(np.array(next_state_batch))}, session=self.sess), axis=1)
+
+            target_q_values_batch = np.array([target_q_values_batch[i][action] for i, action in enumerate(actions)])
+
+            # shape = (BATCH_SIZE,)
+
+            y_batch = reward_batch + (1 - terminal_batch) * self.gamma_n * target_q_values_batch
+
+
+
+
+
+            error_batch = self.error_abs.eval(feed_dict={
+                self.s: np.float32(np.array(state_batch)),
+
+                self.a: action_batch,
+
+                self.y: y_batch
+
+            }, session=self.sess)
+
+
+
+
+
+            loss, _ = self.sess.run([self.loss, self.grad_update], feed_dict={
+                self.s: np.float32(np.array(state_batch)),
+
+                self.a: action_batch,
+
+                self.y: y_batch
+
+                #self.w: w_batch
+
+            })
+
+            self.total_loss += loss
+
+            self.total_time += time.time() - start
+
+
+
+            # Memory update
+
+            [self.remote_memory.update(idx_batch[i],error_batch[i]) for i in range(len(idx_batch))]
+
+
+
+            self.t += 1
+
+
+
+            if self.t % self.print_interval == 0:
+
+                text_l = 'AVERAGE LOSS: {0:.5F} / AVG_MAX_Q: {1:2.4F} / LEARN PER SECOND: {2:.1F} / NUM LEARN: {3:5d}'.format(
+
+                    self.total_loss/self.print_interval, self.total_q_max/(self.print_interval*self.batch_size), self.print_interval/self.total_time, self.t)
+
+                print(text_l)
+
+                with open(self.env_name+'_output.txt','a') as f:
+
+                    f.write(text_l+"\n")
+
+                #print("Average Loss: ", self.total_loss/PRINT_LOSS_INTERVAL, " / Learn Per Second: ", PRINT_LOSS_INTERVAL/self.total_time, " / AVG_MAX_Q", self.total_q_max/(PRINT_LOSS_INTERVAL*BATCH_SIZE))
+
+                self.total_loss = 0
+
+                self.total_time = 0
+
+                self.total_q_max = 0
+
+
+
+            # Remove excess memory
+
+            # if self.t % self.memory_remove_interval == 0 and self.remote_memory.length() > self.replay_memory_size:
+
+            #     self.remote_memory.remove()
+
+
+
+            # Update target network
+
+            if self.t % self.target_update_interval == 0:
+
+                self.sess.run(self.update_target_network)
+
+
+
+            # Save network
+
+            if self.t % self.save_interval == 0:
+
+                if True:
+                    #original
+                    save_path = self.saver.save(self.sess, self.save_network_path , global_step=(self.t))
+                    print('Successfully saved: ' + save_path)
+
+                    #チェックポイントと一緒に移植したSave modelも実行する
+                    #self.SaveModel(self.save_network_path)
+                else:
+                    #ちゃんと保存できてなかったらこっちを試す
+                    json_string = model.to_json()
+                    open(self.save_network_path + 'learner.json', 'w').write(json_string)
+
+                    #save weight
+                    model.save_weights(self.save_network_path + 'learner.h5')
+
+
+        print("The Learning is Over.")
+
+        time.sleep(0.5)
+
+
+# learner EOF
 
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
@@ -1743,6 +1473,7 @@ from keras import backend as K
 
 import time
 
+import os
 
 
 class Agent:
