@@ -51,7 +51,7 @@ class Actor:
 
                  #no_op_steps=30, # Maximum number of "do nothing" actions to
                  #be performed by the agent at the start of an episode
-                 no_op_steps=0,
+                 no_op_steps=4,
 
 
                  epsilon=0.4,
@@ -137,8 +137,6 @@ class Actor:
         self.t = 0
 
         self.repeated_action = 0
-
-
 
         self.total_reward = 0
 
@@ -444,41 +442,72 @@ class Actor:
         return s, a, self.R, s_, done, q, q_
 
 
-    #デバッグ用、特定の方向（※テスト時に差分が計算できているかチェックする。）
-    #ループの都合上、yがmax→minに突然切り替わるが、全部がきちんと見れている必要はない。
+    #ここでは、Main(つまりagent)に相当する部分を実装する
+    #適切なログを出力できること（ログ開き中に別のログをオープンできるかどうかを確認する必要がある）
+    #MainのTestでこれをやっていたらバグ。for _ in range(random.randint(1, agent.no_op_steps)):
     def getAllQvaluesforDebug(self, episode, best_only=False):
-        self.test_env.reset(True)
-        limiStep = 500
-        currentStep = 0
+        
+        observation = self.test_env.reset(True)
 
-        for _ in range(4):       
+        STEP_LIMIT = 50
+        currentStep = 0
+        terminal = False
+
+        for _ in range(self.no_op_steps):       
             last_observation = observation
-            observation, _, _, _ = self.env.step(4)  # Do nothing
+            # Do nothing
+            observation, _, _, _ = self.test_env.step(4) 
+            #あるいは、ランダム動作
+            #observation, _, _, _ = self.env.step(random.randint(0,5))
 
         state = self.get_initial_state(observation, last_observation)
 
-        while(currentStep < 500):
+        with open(self.network_path + 'act=' + str(self.num) + '_Eval.txt','a') as fs:
+            fs.write('=============================start====================================== \n')
+            fs.write('episode=,' + str(episode) + ',debug start\n')
 
-            with open(self.env_name + '\act=' + str(self.num) + '_evaluation.csv','a') as fs:
-                fs.write('=============================start====================================== \n')
-                fs.write('episode=,' + str(episode) + ',debug start\n')
+        while(currentStep < STEP_LIMIT):
+            
+            while not terminal:
+                last_observation = observation
 
                 best_action = []
-                best_action = get_best_action(state)
+                best_action = self.get_best_action(state)
+
                 observation, reward_ori, terminal, _ = self.test_env.step(best_action)
 
+                self.test_env.render(episode,currentStep,self.network_path + 'act=' + str(self.num) + '_Eval.txt',0)
+
+                with open(self.network_path + 'act=' + str(self.num) + '_Eval.txt','a') as fs:
+                     fs.write('episode:,' + str(episode) + ',steps:,' + str(currentStep) + ',selected_action:,' + str(best_action) + ',reward_ori:,' + str(reward_ori) + '\n')
+
                 #render()したい
-                if terminal:
-                    fs.write('episode=,' + str(episode) + ',complete_reward=' + str(reward_ori) + '\n')
+                with open(self.network_path + 'act=' + str(self.num) + '_Eval.txt','a') as fs:
+                    if terminal:
+                        if reward_ori > 0:
+                            fs.write('episode=,' + str(episode) + ',success,reward=,' + str(reward_ori) + '\n')
+                            fs.write('==============================complete===================================== \n')
+                            return 1,0
+
+                        else:
+                            fs.write('episode=,' + str(episode) + ',failed(stop or OutOfRange),reward=,' + str(reward_ori) + '\n')
+                            fs.write('==============================complete===================================== \n')
+                            return 0,1
 
                 processed_observation = self.preprocess(observation, last_observation)
 
                 next_state = np.append(state[1:, :], processed_observation, axis=0)
 
                 state = next_state
-                fs.write('==============================complete===================================== \n')
-
+    
             currentStep += 1
+
+        with open(self.network_path + 'act=' + str(self.num) + '_Eval.txt','a') as fs:
+            fs.write('episode=,' + str(episode) + ',failed(not Goal),reward=,' + str(reward_ori) + '\n')
+            fs.write('==============================complete===================================== \n')
+
+        return 0,1
+
 
     def get_best_action(self, state):
 
@@ -490,11 +519,19 @@ class Actor:
 
 
 
-    def evaluation(self):
+    def evaluation(self,episode):
         i = 0
-        for i in range(100):
-            self.getAllQvaluesforDebug(i,True)
+        EVAL_NUM = 100
+        s_num = 0
+        f_num = 0
 
+        for i in range(EVAL_NUM):
+            s,f = self.getAllQvaluesforDebug(i,True)
+            s_num += s
+            f_num += f
+
+        with open(self.network_path + '\act=' + str(self.num) + '_Eval(summary).txt','a') as fs:
+            fs.write('episode=,' + str(episode) + ',complete/failed=,' + str(s_num) + ',/,' + str(f_num) + ',percent=,' + str(s_num/EVAL_NUM) + '\n')
 
 
     def run(self):# , server):
@@ -502,6 +539,8 @@ class Actor:
         print('process actor' + str(self.num) + 'train start')
         for i in range(self.num_episodes):
 
+            if i % eps_per_render == 0:
+                self.evaluation()
             #if i % eps_per_render == 0:
                 #self.getAllQvaluesforDebug(i, best_only = False)
 
@@ -509,10 +548,10 @@ class Actor:
 
             observation = self.env.reset()
             last_observation = observation
-            for _ in range(4):
+            for _ in range(self.no_op_steps):
 
                 last_observation = observation
-
+                #stop => done = Trueになってしまうが、見ていないため問題ない 
                 observation, _, _, _ = self.env.step(4)  # Do nothing
 
             state = self.get_initial_state(observation, last_observation)
@@ -562,6 +601,9 @@ class Actor:
 
                 # n-step transition
                 if terminal:      # terminal state
+                    if i % eps_per_render == 0:
+                        with open(self.network_path + '_act_' + str(self.num) + '_train.txt','a') as fs:
+                            fs.write("---------------- complete ----------------")
 
                     while len(self.buffer) > 0:
 
@@ -681,8 +723,8 @@ class Actor:
                     self.sess.run([self.obtain_q_parameters,self.obtain_target_parameters],
                                   feed_dict=self.create_feed_dict(learner_params))
 
-                    #最新パラメータコピーのタイミングでtestモードで評価(とりあえず毎回やっとく)
-                    self.evaluation()
+                    #最新パラメータコピーのタイミングでtestモードで評価する場合
+                    #self.evaluation()
 
 
 
@@ -1855,6 +1897,7 @@ class bias(object):
         self.reward = 0
         self.done = False
         self.action_space = 5
+        self.selectedAction = 0
 
         self.currentState = []
         self.threshold = 0.995
@@ -1882,7 +1925,8 @@ class bias(object):
         self.history = []
 
         if isTest == True:
-            self.field = np.array(self.test_fields[random.randint(0,len(self.test_fields) - 1)])
+            index = random.randint(0,len(self.test_fields) - 1)
+            self.field = np.array(self.test_fields[index])
         else:
             index = random.randint(0,len(self.field_all) - 1)
             #print('selectedIndex:' + str(index))
@@ -2010,6 +2054,7 @@ class bias(object):
     def step(self, act):
         tmpState = np.array(self.currentState)
         dummy = 0
+        self.selectedAction = act
 
         if self.is_overRange == True:
             # print('out of range old')
