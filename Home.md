@@ -1,6 +1,9 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+#参考サイト
+#https://qiita.com/omuram/items/bb7d463d8177cb395bb7
+
 #main start
 
 import os
@@ -61,7 +64,7 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser()
 
-    parser.add_argument('--num_actors', type=int, default=4, help='number of Actors')
+    parser.add_argument('--num_actors', type=int, default=3, help='number of Actors')
 
     parser.add_argument('--env_name', type=str, default='himawari-v0', help='_')
 
@@ -74,7 +77,7 @@ if __name__ == '__main__':
     parser.add_argument('--network_path', type=str, default=0, help='used in loading and saving (default: \'Output\saved_networks/<env_name>\')')
 
     #parser.add_argument('--replay_memory_size', type=int, default=2000000, help='replay memory size')
-    parser.add_argument('--replay_memory_size', type=int, default=1000000, help='replay memory size')
+    parser.add_argument('--replay_memory_size', type=int, default=2000000, help='replay memory size')
     
     #parser.add_argument('--initial_memory_size', type=int, default=20000, help='Learner waits until replay memory stores this number of transition')
     parser.add_argument('--initial_memory_size', type=int, default=20000, help='Learner waits until replay memory stores this number of transition')
@@ -91,7 +94,10 @@ if __name__ == '__main__':
     #parser.add_argument('--state_length', type=int, default=4, help='number of input frames')
     parser.add_argument('--state_length', type=int, default=4, help='number of input frames')
 
-    #parser.add_argument('--n_step', type=int, default=3, help='n step bootstrap target')
+    
+    #通常のDQNでは、次の状態へのstepで得られる報酬と次の状態でのQ値の和が、その状態でのQ値の目標値としていた。
+    #それをn-step先までの累積報酬とn-step先でのQ値の和にしたものが multi-step bootstrap target
+    #nステップ先までの遷移を格納するBufferを作成し、nステップ先まで溜まったら累積報酬を計算してローカルメモリにpushするという感じです。
     parser.add_argument('--n_step', type=int, default=3, help='n step bootstrap target')
 
     parser.add_argument('--gamma', type=float, default=0.99, help='discount factor')
@@ -795,6 +801,7 @@ class Actor:
     def run(self):# , server):
         eps_per_render = round(self.num_episodes / 1000,0)
         print('process actor' + str(self.num) + 'train start')
+        i = 0
         for i in range(self.num_episodes):
 
             if i % eps_per_render == 0:
@@ -852,6 +859,7 @@ class Actor:
                 #next_state = np.append(state[1:, :, :], processed_observation,
                 #axis=0)
 
+                #n-step bootstrap taret用のバッファにためる
                 self.buffer.append((state, action, reward, next_state, terminal, q))
 
                 self.R = round((self.R + reward * self.gamma_n) / self.gamma,3)
@@ -866,13 +874,21 @@ class Actor:
                     while len(self.buffer) > 0:
 
                         n = len(self.buffer)
-
+    
+                        # self.bufferの最初と最後の要素を取得する。)popではない。
+                        # bufferの構造[state,action,reward,next_state,terminal, q-value(networkのeval結果)]
+                        # [n_step*terminal][7?]
+                        # get_sampleで出てくるrはself.Rのであることに注意
                         s, a, r, s_, done, q, q_ = self.get_sample(n)
 
                         self.local_memory.append((s, a, r, s_, done, q, q_))
 
+                        # R = (R - reward) / gamma
+                        #ここで計算されたRは次ループ時の"r"に相当する。=>ローカルメモリに追加される。
+                        #terminalまでに得た報酬の総和Rから、即時報酬を引いていく。各行動に対する価値の分配
                         self.R = round((self.R - self.buffer[0][2]) / self.gamma,3)
 
+                        #スタート→ゴールまで段々とRを計算していく感じ
                         self.buffer.pop(0)
 
                     self.R = 0
@@ -880,6 +896,8 @@ class Actor:
 
                 if len(self.buffer) >= self.n_step:
 
+                    # self.buffer[0]とself.buffer[引数-1]の情報を取得する。
+                    # 現在地とnstep先の遷移状態を得る。
                     s, a, r, s_, done, q, q_ = self.get_sample(self.n_step)
 
                     self.local_memory.append((s, a, r, s_, done, q, q_))
@@ -909,7 +927,7 @@ class Actor:
 
 
                     for _ in range(self.send_size):
-
+                        #先に入ったものから取り出す（スタート→ゴールの順）
                         data = self.local_memory.popleft()
 
                         state_batch.append(data[0])
@@ -917,8 +935,6 @@ class Actor:
                         action_batch.append(data[1])
 
                         reward_batch.append(data[2])
-
-                        #shape = (BATCH_SIZE, 4, 32, 32)
 
                         next_state_batch.append(data[3])
 
@@ -929,16 +945,16 @@ class Actor:
                         qn_batch.append(data[6])
 
 
-                    #remote_memory.extend(send)
-
                     terminal_batch = np.array(terminal_batch) + 0
 
                     # shape = (BATCH_SIZE, num_actions)
                     target_q_values_batch = self.target_q_values.eval(feed_dict={self.st: np.float32(np.array(next_state_batch))}, session=self.sess)
 
                     # DDQN
+                    #1番q値が大きいものを選択
                     actions = np.argmax(qn_batch, axis=1)
 
+                    #各行動に対するq値を取得
                     target_q_values_batch = np.array([target_q_values_batch[i][action] for i, action in enumerate(actions)])
 
                     # shape = (BATCH_SIZE,)
@@ -980,9 +996,6 @@ class Actor:
 
                     self.sess.run([self.obtain_q_parameters,self.obtain_target_parameters],
                                   feed_dict=self.create_feed_dict(learner_params))
-
-                    #最新パラメータコピーのタイミングでtestモードで評価する場合
-                    #self.evaluation()
 
 
 
@@ -1032,7 +1045,7 @@ class Actor:
 
 
 
-        print("Actor", self.num, "is Over.")
+        print("Actor", self.num, "episodes" , i ,"is Over.")
 
         time.sleep(0.5)
 
@@ -1051,8 +1064,9 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 class bias(object):
-    def make(self, tData, vData, env_name=""):
+    def make(self, tData, vData, env_name="", targetRate = 0.995):
         self.env_name = env_name
+        self.targetRate = targetRate
         self.width = 15
         self.height = 8
         self.channel = 6
@@ -1087,29 +1101,28 @@ class bias(object):
 
         return self
 
-    def reset(self,isTest=False):
+    def reset(self,isChangeMap=True, isTest=False):
         self.is_overRange = False
         self.done = False
         self.history = []
 
-        if isTest == True:
-            index = random.randint(0,len(self.test_fields) - 1)
-            self.field = np.array(self.test_fields[index])
-        else:
-            index = random.randint(0,len(self.field_all) - 1)
-            #print('selectedIndex:' + str(index))
-            self.field = np.array(self.field_all[index])
+        if isChangeMap:
+            self.currentTarget = []
+
+            if isTest == True:
+                self.field = np.array(self.test_fields[random.randint(0,len(self.test_fields) - 1)])
+            else:
+                index = random.randint(0,len(self.field_all) - 1)
+                self.field = np.array(self.field_all[index])
 
         x = random.randint(0,self.width - 1)
         y = random.randint(0,self.height - 1)
+        # ch0~4
         
-        self.currentTarget = []
         self.currentState = []
         self.currentState.append(x)
         self.currentState.append(y)
-        # ch0のみ
-        #self.currentState.append(self.field[x,y,5])      
-
+        
         for i in self.field[x,y]:
             self.currentState.append(i)
 
@@ -1118,8 +1131,9 @@ class bias(object):
             self.currentState.append(0)
         self.oldState = np.array(self.currentState)
 
-        #thresholdの設定
-        self.set_threashold()
+        if isChangeMap:
+            #thresholdの設定
+            self.set_threashold()
 
         return self.currentState
 
@@ -1139,7 +1153,7 @@ class bias(object):
             if tmpMax > self.currentMax:
                 self.currentMax = tmpMax
 
-        self.threshold = self.currentMax * 0.995
+        self.threshold = self.currentMax * self.targetRate
 
         #set targetList
         for y in range(self.height):
@@ -1155,28 +1169,42 @@ class bias(object):
     def render(self,episode, step, filePath='', number=0):
         np.set_printoptions(threshold=np.inf,suppress=True)
 
-        self.renderData = np.array([['□','□','□','□','□','□','□','□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□','□','□','□','□','□','□','□'],
-                       ['□','□','□','□','□','□','□','□','□','□','□','□','□','□','□']])
+        #外に出たのかどうかを目視したい
+        self.renderData = np.array([
+                       ['__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__'],
+                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
+                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
+                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
+                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
+                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
+                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
+                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
+                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
+                       ['__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__']])
 
         copy_currentTarget = []
 
         for copy_currentTarget in self.currentTarget:
-            self.renderData[int(copy_currentTarget[1]),int(copy_currentTarget[0])] = '■'
+            self.renderData[int(copy_currentTarget[1])+1,int(copy_currentTarget[0])+1] = '■'
 
         copy_history = []
         for copy_history in self.history:
-            self.renderData[int(copy_history[0]),int(copy_history[1])] = copy_history[2]
+            self.renderData[int(copy_history[0]+1),int(copy_history[1])+1] = copy_history[2]
 
-        if self.renderData[int(self.currentState[1]),int(self.currentState[0])] == '■':
-            self.renderData[int(self.currentState[1]),int(self.currentState[0])] = '◎'
+        if self.is_overRange:
+            if self.selectedAction == 0:
+                self.renderData[int(self.currentState[1]+1),int(self.currentState[0])+2] = '×'
+            elif self.selectedAction == 1:
+                self.renderData[int(self.currentState[1]+1),int(self.currentState[0])] = '×'
+            elif self.selectedAction == 2:
+                self.renderData[int(self.currentState[1]+2),int(self.currentState[0])+1] = '×'
+            elif self.selectedAction == 3:
+                self.renderData[int(self.currentState[1]),int(self.currentState[0])+1] = '×'
+        elif self.renderData[int(self.currentState[1]+1),int(self.currentState[0])+1] == '■':
+            self.renderData[int(self.currentState[1]+1),int(self.currentState[0])+1] = '◎'
         else:
-            self.renderData[int(self.currentState[1]),int(self.currentState[0])] = '○'
+            if self.selectedAction != 4:
+                self.renderData[int(self.currentState[1]+1),int(self.currentState[0])+1] = '○'
 
         with open(filePath,'a') as f:
             f.write('actNumber:' + str(number) + ',episode:' + str(episode) + ',step:' + str(step) + '\n')
@@ -1185,6 +1213,7 @@ class bias(object):
         np.set_printoptions(threshold=1000,suppress=True)
 
         return self.get_renderData()
+
 
     def get_renderData(self):
         return self.format_array()
@@ -1219,12 +1248,12 @@ class bias(object):
         return reward, is_completed
 
 
-
     def step(self, act):
         tmpState = np.array(self.currentState)
         dummy = 0
         self.selectedAction = act
 
+        #既に範囲外にも関わらず入ってきたら強制的にoutofRange
         if self.is_overRange == True:
             # print('out of range old')
             self.reward = self.reward_out_range
@@ -1233,9 +1262,10 @@ class bias(object):
         
         # range 判定必須
         #tmpState[0] = X軸, [1] = Y軸
+        #※historyに追加されるのは[y,x,act]の順
         if act == 0:
             tmp = [tmpState[1],tmpState[0],"→"]
-            self.history.append(tmp)
+            self.history.append(tmp)    
             tmpState[0] += 1
 
         elif act == 1:
@@ -1251,10 +1281,12 @@ class bias(object):
             self.history.append(tmp)
             tmpState[1] -= 1
         elif act == 4:
+            tmp = [tmpState[1],tmpState[0],"●"]
+            self.history.append(tmp)
             tmpState[0] += 0
             tmpState[1] += 0
 
- # update後の値 0 < x < width , 0 < y < height
+        # update後の値 0 < x < width , 0 < y < height
         if tmpState[0] <= (self.width-1) and tmpState[0] >= 0 and tmpState[1] <= (self.height-1) and tmpState[1] >= 0:
             self.is_overRange = False
         else:
@@ -1309,7 +1341,9 @@ class bias(object):
 
         #例えば (0~12まで) self.currentState[:13], self.reward, self.done
         return self.currentState, self.reward, self.done, dummy
+
 #env EOF
+
 
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
@@ -1477,7 +1511,9 @@ class Learner:
 
                  print_interval=100,
 
-                 max_queue_no_added=2000):
+                 #max_queue_no_added=2000
+                 #Queueが空になる現象がX回起きたら終了
+                 max_queue_no_added=10000):
 
 
 
