@@ -161,45 +161,24 @@ class Actor:
             self.epsilon_step = (initial_epsilon - final_epsilon) / anealing_steps
 
 
-
-
-
-
-
         self.local_memory = deque(maxlen=self.send_size * 2)
 
         self.buffer = []
 
         self.R = 0
 
-
-
-        # with tf.device("/cpu:0"):
-        #print('act test state_size:' + str(self.state_size))
-
-        #print('process actor' + str(self.num) + 'build m net start')
         self.s, self.q_values, q_network = self.build_network()
-        #print('process actor' + str(self.num) + 'build m net comp')
 
         self.q_network_weights = self.bubble_sort_parameters(q_network.trainable_weights)
 
-
-        #print('process actor' + str(self.num) + 'build t net start')
         self.st, self.target_q_values, target_network = self.build_network()
-        #print('process actor' + str(self.num) + 'build t net comp')
         self.target_network_weights = self.bubble_sort_parameters(target_network.trainable_weights)
 
-
-
         self.a, self.y, self.q, self.error = self.td_error_op()
-
-        #print('process actor' + str(self.num) + '1')
 
         learner_params = self.param_queue.get()
 
         shapes = self.get_params_shape(learner_params)
-
-        #print('process actor' + str(self.num) + '2')
 
         self.ph_list = [tf.placeholder(tf.float32, shape=shapes[i]) for i in range(len(shapes))]
 
@@ -209,20 +188,13 @@ class Actor:
 
         self.obtain_target_parameters = [self.target_network_weights[i].assign(self.target_ph_list[i]) for i in range(len(self.target_network_weights))]
 
-
-        #print('process actor' + str(self.num) + '3')
         self.sess = sess
 
-
-
         self.sess.run(tf.global_variables_initializer())
-
-        #print('process actor' + str(self.num) + '4')
 
         self.sess.run([self.obtain_q_parameters,self.obtain_target_parameters],
                       feed_dict=self.create_feed_dict(learner_params))
 
-        #print('process actor' + str(self.num) + '5')
 
     def create_feed_dict(self, learner_params):
 
@@ -237,9 +209,6 @@ class Actor:
         return feed_dict
 
 
-
-
-
     def get_params_shape(self, learner_params):
 
         shapes = []
@@ -249,7 +218,6 @@ class Actor:
             shapes.append(p.shape)
 
         return shapes
-
 
 
     def bubble_sort_parameters(self, arr):
@@ -271,114 +239,53 @@ class Actor:
         return arr
 
 
-
-
-
     def td_error_op(self):
-
+        
         a = tf.placeholder(tf.int64, [None])
 
         y = tf.placeholder(tf.float32, [None])
 
         q = tf.placeholder(tf.float32, [None,None])
 
-        #w = tf.placeholder(tf.float32, [None])
-
-
-
         # Convert action to one hot vector.  shape=(BATCH_SIZE, num_actions)
-
         a_one_hot = tf.one_hot(a, self.num_actions, 1.0, 0.0)
 
         # shape = (BATCH_SIZE,)
-
         q_value = tf.reduce_sum(tf.multiply(q, a_one_hot), reduction_indices=1)
-
-
 
         # Clip the error, the loss is quadratic when the error is in (-1, 1),
         # and linear outside of that region
-
         error = tf.abs(y - q_value)
-
-
 
         return a, y, q, error
 
 
-        #tensorflow.python.framework.errors_impl.InvalidArgumentError:
-        #1,4,12
-        #ValueError：Dimensions must be equal, but are 4 and 0 for
-        #'lambda_1/add' (op: 'Add') with input shapes: [?,4,6,1], [?,0,4,6].
-        #12,4,
-        #ValueError: Dimensions must be equal, but are 6 and 11 for
-        #'learner_parameters/lambda_1/add' (op: 'Add') with input shapes:
-        #[?,6,1], [?,11,6].
-        #4,12
-        #ValueError: Dimensions must be equal, but are 6 and 3 for
-        #'lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,3,6].
+    def build_network(self):
+        l_input = Input(shape=(4,12,)) 
 
-    def build_network(self, sequential=False):
-        #つまり、input shapeの順番はchannel last(None, データサイズ, 変数の種類数)が正しいのではないかと思います。
-        #l_input = Input(shape=(4,84,84))
-        #l_input = Input(shape=(14,))
+        fltna = Flatten()(l_input)
+        fltn = Dense(64, activation='relu', name="in")(fltna)
+        v = Dense(64, activation='relu', name="dense_v1")(fltn)
+        v = Dense(1, name="dense_v2")(v)
+        adv = Dense(64, activation='relu', name="dense_adv1")(fltna)
+        adv = Dense(self.num_actions, name="dense_adv2")(adv)
+        y = concatenate([v,adv])
 
-        if sequential == False:
-            l_input = Input(shape=(4,12,)) 
-            #print('learner' + 'input shape define comp')
+        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
+        model = Model(input=l_input,output=l_output)
 
-            fltna = Flatten()(l_input)
-            fltn = Dense(64, activation='relu', name="in_")(fltna)
-            #print('learner' + 'dense in_ comp')
-
-            v = Dense(64, activation='relu', name="dense_v1_")(fltn)
-            #print('learner' + 'dense_v1_ comp')
-
-            v = Dense(1, name="dense_v2_")(v)
-            #print('learner' + 'dense_v2_ comp')
-
-            adv = Dense(64, activation='relu', name="dense_adv1_")(fltna)
-            #print('learner' + 'dense_adv1_ comp')
-
-            adv = Dense(self.num_actions, name="dense_adv2_")(adv)
-            #print('learner' + 'dense_adv2_ comp')
-            #print('learner' + 'dense_adv2_ comp',flush=True)
-
-            y = concatenate([v,adv])
-            print('learner' + 'concatenate comp')
-
-            l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-            #print(l_output)
-            #print('process actor' + str(self.num) + 'Lambda comp')
-            # disable comma
-            #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:]
-            #- tf.stop_gradient(K.mean(a[:,1:],keepdims=True)),
-            #output_shape=(self.num_actions))(y)
-            model = Model(input=l_input,output=l_output)
-            #print('process actor' + str(self.num) + 'model generate comp')
-
-            s = tf.placeholder(tf.float32, [None, 4,12])
-            #print('process actor' + str(self.num) + 'define placeholder comp')
-            #s = tf.placeholder(tf.float32, [None, self.state_length,
-            #self.frame_width, self.frame_height])
-            q_values = model(s)
-            #print('process actor' + str(self.num) + 'set placeholder comp')
-
-        else:
-            #未実装
-            tmp = []
+        s = tf.placeholder(tf.float32, [None, 4,12])
+        q_values = model(s)
 
         return s, q_values, model
 
 
-
     def preprocess(self, observation, last_observation):
-        #関数内だから大丈夫だと思うが、念のため
+
         processed_observation = np.array(observation[2:])
 
         return np.reshape(processed_observation, (1,self.state_size))        #return np.reshape(processed_observation, (1, self.frame_width,
                                                                              #self.frame_height))
-
 
     def get_action_and_q(self, state):
 
@@ -412,8 +319,7 @@ class Actor:
         return action, q[0]
 
     def get_initial_state(self, observation, last_observation):
-        #関数内だから大丈夫だと思うが、念のため
-        #2次元の場合の[2:]は意味合いが違う。
+
         processed_observation = np.array(observation[2:])
 
         #次元数を合わせるため同じものを4回並べる
@@ -452,9 +358,6 @@ class Actor:
         return s, a, self.R, s_, done, q, q_
 
 
-    #ここでは、Main(つまりagent)に相当する部分を実装する
-    #適切なログを出力できること（ログ開き中に別のログをオープンできるかどうかを確認する必要がある）
-    #MainのTestでこれをやっていたらバグ。for _ in range(random.randint(1, agent.no_op_steps)):
     def getAllQvaluesforDebug(self, episode, best_only=False):
         
         observation = self.test_env.reset(True)
@@ -491,7 +394,6 @@ class Actor:
                 with open(self.network_path + 'act=' + str(self.num) + '_Eval.txt','a') as fs:
                      fs.write('episode:,' + str(episode) + ',steps:,' + str(currentStep) + ',selected_action:,' + str(best_action) + ',reward_ori:,' + str(reward_ori) + '\n')
 
-                #render()したい
                 with open(self.network_path + 'act=' + str(self.num) + '_Eval.txt','a') as fs:
                     if terminal:
                         if reward_ori > 0:
@@ -554,8 +456,7 @@ class Actor:
             #if i % eps_per_render == 0:
                 #評価用
                 #self.evaluation(i)
-            #if i % eps_per_render == 0:
-                #self.getAllQvaluesforDebug(i, best_only = False)
+
             isSqueeze = False
             terminal = False
 
@@ -585,9 +486,6 @@ class Actor:
                 else:
                     action, q = self.get_action_and_q(state)
 
-                #デバッグ用(マルチスレッド上では動かないかもしれない)
-                
-
                 observation, reward_ori, terminal, r_args = self.env.step(action)
                 if self.num_episodes / 5 > i:
                     if (r_args.isOverThreashold == True) and (random.random() > 0.2):
@@ -611,17 +509,10 @@ class Actor:
 
                 next_state = np.append(state[1:, :], processed_observation, axis=0)
 
-                #debug
-                #print('process actor' + str(self.num) + 'next_state=' +
-                #str(next_state))
-                #next_state = np.append(state[1:, :, :], processed_observation,
-                #axis=0)
-
                 #n-step bootstrap taret用のバッファにためる
                 self.buffer.append((state, action, reward, next_state, terminal, q))
 
                 self.R = round((self.R + reward * self.gamma_n) / self.gamma,3)
-
 
                 # n-step transition
                 if terminal:      # terminal state
@@ -912,7 +803,6 @@ class Memory:   # stored as ( s, a, r, s_ ) in SumTree
             b = segment * (i + 1)
 
 
-
             s = random.uniform(a, b)
 
             (idx, p, data) = self.tree.get(s)
@@ -948,13 +838,6 @@ class Memory:   # stored as ( s, a, r, s_ ) in SumTree
             self.max_p = np.max(p_batch)
 
         self.tree.update_batch(idx_batch, p_batch)
-
-
-
-
-
-
-
 
 
 
@@ -1042,24 +925,15 @@ class Learner:
 
         self.remote_memory = Memory(self.replay_memory_size)
 
-        #tmp = bias()
-        #self.num_actions = tmp.make(tData, vData, args.env_name).action_space
         self.num_actions = 5 #envi.make(args.env_name).action_space.n
-
-
 
         self.t = 0
 
         self.total_time = 0
 
-
-
         self.queue_not_changed_count = 0
 
-
-
         # Parameters used for summary
-
         self.total_reward = 0
 
         self.total_q_max = 0
@@ -1070,45 +944,65 @@ class Learner:
 
         self.episode = 0
 
+        #weightだけ読み込む
+        #model.load_weights()
 
+        #weightだけ保存
+        #model.save_weights()
+
+        #パターン2
+        #from keras.models import load_model
+        #import keras.backend as K
+
+        #def loss_function(ytrue, ypred):
+            #return  K.maximum(K.sign(ytrue), 0) * (ytrue - ypred)**2
+
+        #新しいバージョン
+        #model = load_model("model.h5", custom_objects={'loss_function': loss_function})
+
+        #自作を読み込む場合パターン1##　古いバージョン
+        #model = load_model("model.h5", {"Scaling": Scaling}) #Scalingはクラス、
+        ###
+
+        
+
+        #from keras.callbacks import ModelCheckpoint
+        #自作callback
+        #callbacks = []
+        #callbacks.append(いろいろ)
+        #callbacks.append(いろいろ)
+        #callbacks.append(いろいろ)
+        #model.fit(略, callbacks=callbacks)
+        #
+
+        #best only
+        # callbacks.append(ModelCheckpoint(filepath="model.best.h5", save_best_only=True))
+        #全周期の場合
+        #callbacks.append(ModelCheckpoint(filepath="model.ep{epoch:02d}.h5"))
 
         self.start = 0
 
         self.tData = tData
         self.vData = vData
 
-        # with tf.device('/gpu:0'):
-        #print('learner test state_size:' + str(self.state_size))
-        #print('learner' + 'build m net start')
         with tf.variable_scope("learner_parameters", reuse=True):
             self.s, self.q_values, q_network = self.build_network()
-        #print('learner' + 'build m net comp')
-
         self.q_network_weights = self.bubble_sort_parameters(q_network.trainable_weights)
-        #print('learner' + 'bubble sort m net comp')
 
         # Create target network
-        #print('learner' + 'build t net start')
         with tf.variable_scope("learner_target_parameters", reuse=True):
             self.st, self.target_q_values, self.target_network = self.build_network()
-        #print('learner' + 'build t net comp')
-
         self.target_network_weights = self.bubble_sort_parameters(self.target_network.trainable_weights)
-        #print('learner' + 'bubble sort t net comp')
 
         # Define target network update operation
-
         self.update_target_network = [self.target_network_weights[i].assign(self.q_network_weights[i]) for i in range(len(self.target_network_weights))]
-        #print('learner' + 'update t net comp')
 
         # Define loss and gradient update operation
         self.a, self.y, self.error_abs, self.loss, self.grad_update, self.gv, self.cl = self.build_training_op(self.q_network_weights)
-        #print('learner' + 'loss and gradient op comp')
 
         self.sess = sess
 
         self.sess.run(tf.global_variables_initializer())
-        #print('learner' + 'sess initialize comp')
 
         with tf.device("/cpu:0"):
             #saved networkweighではない？
@@ -1161,10 +1055,12 @@ class Learner:
             print('LOAD MODEL not found',flush=True)
             self.target_network.saveModel(filePath)
             
+
     #self."network"→build後のnetworkのこと。
     def SimpleLoadModel(self, filePath):
         del self.target_network.model
         self.target_network.model = load_model(fileName)
+
 
     def SaveModel(self, filePath):
         self.target_network.model.save(fileName)
@@ -1188,65 +1084,26 @@ class Learner:
 
         return arr
 
-        #tensorflow.python.framework.errors_impl.InvalidArgumentError:
-        #1,4,12
-        #ValueError：Dimensions must be equal, but are 4 and 0 for
-        #'lambda_1/add' (op: 'Add') with input shapes: [?,4,6,1], [?,0,4,6].
-        #12,4,
-        #ValueError: Dimensions must be equal, but are 6 and 11 for
-        #'learner_parameters/lambda_1/add' (op: 'Add') with input shapes:
-        #[?,6,1], [?,11,6].
-        #4,12
-        #ValueError: Dimensions must be equal, but are 6 and 3 for
-        #'lambda_1/add' (op: 'Add') with input shapes: [?,6,1], [?,3,6].
-
     def build_network(self):
-        #つまり、input shapeの順番はchannel last(None, データサイズ, 変数の種類数)が正しいのではないかと思います。
-        #l_input = Input(shape=(4,84,84))
-        #l_input = Input(shape=(14,))
-
         l_input = Input(shape=(4,12,)) 
-        #print('learner' + 'input shape define comp')
 
         fltna = Flatten()(l_input)
         fltn = Dense(64, activation='relu', name="in_")(fltna)
-        #print('learner' + 'dense in_ comp')
-
         v = Dense(64, activation='relu', name="dense_v1_")(fltn)
-        #print('learner' + 'dense_v1_ comp')
-
         v = Dense(1, name="dense_v2_")(v)
-        #print('learner' + 'dense_v2_ comp')
-
         adv = Dense(64, activation='relu', name="dense_adv1_")(fltna)
-        #print('learner' + 'dense_adv1_ comp')
-
         adv = Dense(self.num_actions, name="dense_adv2_")(adv)
-        #print('learner' + 'dense_adv2_ comp')
-        #print('learner' + 'dense_adv2_ comp',flush=True)
 
         y = concatenate([v,adv])
-        #print('learner' + 'concatenate comp')
 
         l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        #print(l_output)
-        #print('learner' + 'Lambda comp')
-        # disable comma
-        #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] -
-        #tf.stop_gradient(K.mean(a[:,1:],keepdims=True)),
-        #output_shape=(self.num_actions))(y)
         model = Model(input=l_input,output=l_output)
         #print('learner' + 'model generate comp')
 
         s = tf.placeholder(tf.float32, [None, 4,12])
-        #print('learner' + 'define placeholder comp')
-        #s = tf.placeholder(tf.float32, [None, self.state_length,
-        #self.frame_width, self.frame_height])
         q_values = model(s)
-        #print('learner' + 'set placeholder comp')
 
         return s, q_values, model
-
 
 
     def huber_loss(self, x, delta=1.0):
@@ -1258,28 +1115,17 @@ class Learner:
             delta * (tf.abs(x) - 0.5 * delta))
 
 
-
-
-
     def build_training_op(self, q_network_weights):
 
         a = tf.placeholder(tf.int64, [None])
 
         y = tf.placeholder(tf.float32, [None])
 
-        #w = tf.placeholder(tf.float32, [None])
-
-
-
         # Convert action to one hot vector.  shape=(BATCH_SIZE, num_actions)
-
         a_one_hot = tf.one_hot(a, self.num_actions, 1.0, 0.0)
 
         # shape = (BATCH_SIZE,)
-
         q_value = tf.reduce_sum(tf.multiply(self.q_values, a_one_hot), reduction_indices=1)
-
-
 
         # Clip the error, the loss is quadratic when the error is in (-1, 1),
         # and linear outside of that region
@@ -1290,8 +1136,6 @@ class Learner:
 
         loss = tf.reduce_mean(errors)
 
-
-
         optimizer = tf.train.RMSPropOptimizer(self.lr, decay=0.95, epsilon=1.5e-7, centered=True)
 
         grads_and_vars = optimizer.compute_gradients(loss, var_list=q_network_weights)
@@ -1300,10 +1144,7 @@ class Learner:
 
         grad_update = optimizer.apply_gradients(capped_gvs)
 
-
-
         return a, y, tf.abs(td_error), loss, grad_update ,grads_and_vars, capped_gvs
-
 
 
     def load_network(self):
@@ -1321,19 +1162,11 @@ class Learner:
             print('Training new network atLearner...')
 
 
-
-
-
-
-
     def run(self):#, server):
-
-
-        
+      
         if self.remote_memory.length() < self.initial_memory_size:
             #メモリが一定数溜まるまでココ
             print("Learner is Waiting... Replay memory have {} transitions".format(self.remote_memory.length()))
-
 
             while not self.queue.empty():
                 #キュー(td_err)に何か入ってれば取り出す
@@ -1343,8 +1176,6 @@ class Learner:
                     #リモートメモリ(優先度木)に追加する
                     self.remote_memory.add(t_error[0][i], t_error[1][i])
 
-
-
             if not self.param_queue.full():
                 #フルになるまで再帰呼び出し
                 params = self.sess.run((self.q_network_weights, self.target_network_weights))
@@ -1352,8 +1183,6 @@ class Learner:
                 while not self.param_queue.full():
                     #満タンじゃなくなるまで取り出し
                     self.param_queue.put(params)
-
-
 
             time.sleep(4)
 
@@ -1367,8 +1196,6 @@ class Learner:
 
             start = time.time()
 
-
-
             state_batch = []
 
             action_batch = []
@@ -1380,10 +1207,6 @@ class Learner:
             terminal_batch = []
 
             w_batch = []
-
-
-
-
 
             if self.queue.empty():
 
@@ -1401,8 +1224,6 @@ class Learner:
 
                         self.remote_memory.add(t_error[0][i], t_error[1][i])
 
-
-
             if not self.param_queue.full():
 
                 params = self.sess.run((self.q_network_weights, self.target_network_weights))
@@ -1410,10 +1231,6 @@ class Learner:
                 while not self.param_queue.full():
 
                     self.param_queue.put(params)
-
-
-
-
 
             minibatch, idx_batch = self.remote_memory.sample(self.batch_size)
 
@@ -1427,16 +1244,11 @@ class Learner:
 
                 reward_batch.append(data[2])
 
-                #shape = (BATCH_SIZE, 4, 32, 32)
-
                 next_state_batch.append(data[3])
 
                 terminal_batch.append(data[4])
 
-
                 self.total_q_max += np.max(self.q_values.eval(feed_dict={self.s: [np.float32(data[0])]},session=self.sess))
-
-
 
             # Convert True to 1, False to 0
 
@@ -1454,10 +1266,6 @@ class Learner:
 
             y_batch = reward_batch + (1 - terminal_batch) * self.gamma_n * target_q_values_batch
 
-
-
-
-
             error_batch = self.error_abs.eval(feed_dict={
                 self.s: np.float32(np.array(state_batch)),
 
@@ -1468,9 +1276,6 @@ class Learner:
             }, session=self.sess)
 
 
-
-
-
             loss, _ = self.sess.run([self.loss, self.grad_update], feed_dict={
                 self.s: np.float32(np.array(state_batch)),
 
@@ -1478,24 +1283,16 @@ class Learner:
 
                 self.y: y_batch
 
-                #self.w: w_batch
-
             })
 
             self.total_loss += loss
 
             self.total_time += time.time() - start
 
-
-
             # Memory update
-
             [self.remote_memory.update(idx_batch[i],error_batch[i]) for i in range(len(idx_batch))]
 
-
-
             self.t += 1
-
 
 
             if self.t % self.print_interval == 0:
@@ -1507,11 +1304,6 @@ class Learner:
                 with open(self.env_name + '_output.txt','a') as f:
 
                     f.write(text_l + "\n")
-
-                #print("Average Loss: ", self.total_loss/PRINT_LOSS_INTERVAL, "
-                #/ Learn Per Second: ", PRINT_LOSS_INTERVAL/self.total_time, "
-                #/ AVG_MAX_Q",
-                #self.total_q_max/(PRINT_LOSS_INTERVAL*BATCH_SIZE))
 
                 self.total_loss = 0
 
@@ -1531,7 +1323,6 @@ class Learner:
 
 
             # Update target network
-
             if self.t % self.target_update_interval == 0:
 
                 self.sess.run(self.update_target_network)
@@ -1539,27 +1330,28 @@ class Learner:
 
 
             # Save network
-
             if self.t % self.save_interval == 0:
 
-                if True:
-                    #original
-                    save_path = self.saver.save(self.sess, self.save_network_path , global_step=(self.t))
-                    print('Successfully saved: ' + save_path)
+                #original
+                save_path = self.saver.save(self.sess, self.save_network_path , global_step=(self.t))
+                print('Successfully saved: ' + save_path)
 
-                    #DIRECTORY_NAME = self.save_network_path + '\\' #os.path.dirname(os.path.abspath(__file__)) + '\\'
-                    #MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
-                    #self.target_q_values.saveModel(MODEL_FILE_NAME)
+                #weightだけ保存
+                DIRECTORY_NAME = self.save_network_path + '\\' #os.path.dirname(os.path.abspath(__file__)) + '\\'
+                MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
 
-                    #チェックポイントと一緒に移植したSave modelも実行する
-                    #self.SaveModel(self.save_network_path)
-                else:
-                    #ちゃんと保存できてなかったらこっちを試す
-                    json_string = model.to_json()
-                    open(self.save_network_path + 'learner.json', 'w').write(json_string)
+                self.q_values.save_weights(MODEL_FILE_NAME)
 
-                    #save weight
-                    model.save_weights(self.save_network_path + 'learner.h5')
+                #あるいはこれ
+                #self.q_values.model.save_weights(MODEL_FILE_NAME)
+
+                #ここでこける
+                #DIRECTORY_NAME = self.save_network_path + '\\' #os.path.dirname(os.path.abspath(__file__)) + '\\'
+                #MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
+                #self.target_q_values.saveModel(MODEL_FILE_NAME)
+
+                #チェックポイントと一緒に移植したSave modelも実行する
+                #self.SaveModel(self.save_network_path)
 
 
         DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
@@ -1592,6 +1384,7 @@ from skimage.color import rgb2gray
 from skimage.transform import resize
 
 from keras.models import Model
+from keras.models import load_model
 
 from keras.layers import Conv2D, Flatten, Dense, Input, Lambda, concatenate
 
@@ -1619,10 +1412,7 @@ class Agent:
 
                  no_op_steps=4,                # Maximum number of "do nothing" actions to be performed by the
                                                # agent at the start of an episode
-
                  test_epsilon=0.05):
-
-
 
         self.env_name = args.env_name
 
@@ -1672,16 +1462,8 @@ class Agent:
 
         self.repeated_action = 0
 
-        self.tData = tData
-        self.vData = vData
-
         with tf.variable_scope("learner_parameters", reuse=True):
             self.s, self.q_values, self.q_network = self.build_network()
-
-        DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
-        TEMP_WEIGHTS_FILE_NAME = DIRECTORY_NAME + 'temp_model.h5'
-
-        MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
 
         #各層毎に名前順でパラメタのソートを行う。(意図??)
         #新しいロード方法ではこれは不要か？
@@ -1695,102 +1477,40 @@ class Agent:
         with tf.device("/cpu:0"):
             #コメントにはSaverがうまく動かないとの記載あり
             self.saver = tf.train.Saver(self.q_network_weights)
-            #パスが違うためこちらも試す
-            #self.saver = tf.train.Saver(self.save_network_path)
-
-            #load model
-            #json_string = q_network.to_json()
-            #q_network = model_from_json(json_string)
-
-            #load weights
-            #ちゃんと読めてなかったらこっちを試す
-            #q_network.load_weights(self.save_network_path + 'learner.h5')
 
         # Load network
-
         if self.load:
-            self.LoadModel(self.save_network_path)
+            #weightだけ保存
+            DIRECTORY_NAME = self.save_network_path + '\\' #os.path.dirname(os.path.abspath(__file__)) + '\\'
+            MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
 
-            #読み込むだけではなくてコンパイルも必要か?
-            self.q_network.compile_model()
-            #チェックポイントでエラーが出るため削除(6/7) 代わりに動作保証済のロードで読み込み
-            #self.load_network()
-
-
-    def CopyModel(self, model1, model2):
-        model1.saveModel(TEMP_MODEL_FILE_NAME)
-        model2.loadModel(TEMP_MODEL_FILE_NAME)
-
-
-    def LoadModel(self, filePath):
-        #既存モデルがあれば読み込む
-        if(os.path.exists(filePath)):
-            self.SimpleLoadModel(filePath)
-            #if(os.path.exists(STRONGEST_MODEL_NAME)):
-            #    strongestDualNet.loadModel(STRONGEST_MODEL_NAME)
-            #    print('LOAD MODEL2',flush=True)
-            #else:
-            #    strongestDualNet.loadModel(MODEL_FILE_NAME)
-            #    print('LOAD MODEL',flush=True)
-            print('LOAD MODEL complete',flush=True)
-        else:
-            # 初回は子機配布用にモデルファイルを作成しておく
-            print('LOAD MODEL not found',flush=True)
-            selfPlayDualNet.saveModel(filePath)
+            self.q_values.load_weights(MODEL_FILE_NAME)
             
-    #self."network"→build後のnetworkのこと。
-    def SimpleLoadModel(self, filePath):
-        del self.q_network.model
-        self.q_network.model = load_model(fileName)
+            #self.q_network_weights.load_weights(MODEL_FILE_NAME)
+            #ダメだったらこれ
+            #self.q_values.load_weights(MODEL_FILE_NAME)
+            #あるいはこれ
+            #self.q_network.model.load_weights(MODEL_FILE_NAME)
 
-    def SaveModel(self, filePath):
-        self.q_network.model.save(fileName)
+            #compileが必要？？
 
-    def load_network(self):
-        a = 0
+            #さらにダメだったら、build内のmodelに対してloadする
+
 
     #チェックポイントのロード
-    def load_network_old(self):
+    def load_network(self):
         #この辺でエラー
         checkpoint = tf.train.get_checkpoint_state(self.save_network_path)
 
         if checkpoint and checkpoint.model_checkpoint_path:
             #この辺でエラー
             self.saver.restore(self.sess, checkpoint.model_checkpoint_path)
-            
-            #ロードの前にこれが出ているか確認する。
-            #＊checkoint
-            #＊linera.data-00000-of-00001
-            #＊linear.index
-            #＊linear.meta
-            
-            #パターン2
-            # TensorFlowのセッション
-            #sess = tf.Session()
-            # 訓練済みモデルのmetaファイルを読み込み
-            #saver = tf.train.import_meta_graph('linear.meta')
-            #saver.restore(sess,tf.train.latest_checkpoint('./'))
-
-
-            #dense_v1_など、agent時の読み込みと、保存時のパラーメータ名が異なる。
-            #checkPointは作成されていてもmodelが無い場合はエラーになる
-
-            #これが出たら、宣言前にリストアしようとしている可能性が高い
-            #ValueError: No variables to save
-
-            #パスが悪い可能性がある。model_checkpoint_pathは拡張子が".ckpt"になっているか？？
-            #saver.restore(sess, "model.ckpt")
-
-            #保存されたデータがあるかどうかをチェックする
-            #無ければckptはNoneになる。
-            #ckpt = tf.train.get_checkpoint_state('./'):
 
             print('Successfully loaded: ' + checkpoint.model_checkpoint_path)
 
         else:
 
             print('Training new network...')
-
 
 
     def bubble_sort_parameters(self, arr):
@@ -1813,49 +1533,22 @@ class Agent:
 
 
     def build_network(self):
-        #つまり、input shapeの順番はchannel last(None, データサイズ, 変数の種類数)が正しいのではないかと思います。
-        #l_input = Input(shape=(4,84,84))
-        #l_input = Input(shape=(14,))
-
-        l_input = Input(shape=(4,2,)) 
-        print('learner' + 'input shape define comp')
+        l_input = Input(shape=(4,12,)) 
 
         fltna = Flatten()(l_input)
         fltn = Dense(64, activation='relu', name="in_")(fltna)
-        print('learner' + 'dense in_ comp')
-
         v = Dense(64, activation='relu', name="dense_v1_")(fltn)
-        print('learner' + 'dense_v1_ comp')
-
         v = Dense(1, name="dense_v2_")(v)
-        print('learner' + 'dense_v2_ comp')
-
         adv = Dense(64, activation='relu', name="dense_adv1_")(fltna)
-        print('learner' + 'dense_adv1_ comp')
-
         adv = Dense(self.num_actions, name="dense_adv2_")(adv)
-        print('learner' + 'dense_adv2_ comp')
-        #print('learner' + 'dense_adv2_ comp',flush=True)
 
         y = concatenate([v,adv])
-        print('learner' + 'concatenate comp')
 
         l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        print(l_output)
-        print('learner' + 'Lambda comp')
-        # disable comma
-        #l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] -
-        #tf.stop_gradient(K.mean(a[:,1:],keepdims=True)),
-        #output_shape=(self.num_actions))(y)
         model = Model(input=l_input,output=l_output)
-        print('learner' + 'model generate comp')
 
-        s = tf.placeholder(tf.float32, [None, 4,2])
-        print('learner' + 'define placeholder comp')
-        #s = tf.placeholder(tf.float32, [None, self.state_length,
-        #self.frame_width, self.frame_height])
+        s = tf.placeholder(tf.float32, [None, 4,12])
         q_values = model(s)
-        print('learner' + 'set placeholder comp')
 
         return s, q_values, model
 
@@ -1914,7 +1607,6 @@ class Agent:
                 print('debug act worth=' + str(actions))
                 print(str(actions))
 
-
                 action = np.argmax(actions)
 
             self.repeated_action = action
@@ -1971,8 +1663,8 @@ class bias(object):
         self.reward_complete = 1
         self.history = []
 
-        self.field_all = np.array(tData) #np.reshape(npx,[-1,self.width,self.height,self.channel])
-        self.test_fields = np.array(vData) #np.reshape(npx_test,[-1,self.width,self.height,self.channel])
+        self.field_all = np.array(tData)
+        self.test_fields = np.array(vData)
 
         self.reset()
 
@@ -2016,8 +1708,6 @@ class bias(object):
 
 
     def set_threashold(self, point=None):
-        #全行表示する場合
-        #np.set_printoptions(threshold=np.inf)
 
         disp = []
         tmpMax = 0.0
@@ -2045,7 +1735,7 @@ class bias(object):
 
     def render(self,episode, step, filePath='', number=0):
         np.set_printoptions(threshold=np.inf,suppress=True)
-
+        np.set_printoptions(linewidth=150)
         #外に出たのかどうかを目視したい
         self.renderData = np.array([
                        ['__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__'],
@@ -2491,3 +2181,54 @@ if __name__ == '__main__':
 
 # main EOF
 
+#utlity
+
+import matplotlib.pyplot as plt
+import os
+
+SIZE_X = 150
+SIZE_Y = 115
+CHANNEL_NUM = 1
+
+DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
+MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
+
+def plotACC(hist):
+    plt.plot(
+        hist.history['acc'],
+        "o-",
+        label = 'accuracy')
+
+    plt.plot(
+        hist.history['val_acc'],
+        "o-",
+        label = 'val_acc')
+
+    plt.title('model accuracy')
+    plt.xlabel('epochs')
+    plt.ylabel('accuracy')
+    plt.legend(loc = 'lower right')
+    plt.show()
+
+def plotLoss(hist):
+    plt.plot(
+        hist.history['loss'],
+        "o-",
+        label = 'loss')
+
+    plt.plot(
+        hist.history['val_loss'],
+        "o-",
+        label = 'val_loss')
+
+    plt.title('model loss')
+    plt.xlabel('epochs')
+    plt.ylabel('loss')
+    plt.legend()
+    plt.show()
+
+def plotHistory(hist):
+    plotACC(hist)
+    plotLoss(hist)
+
+#utility
