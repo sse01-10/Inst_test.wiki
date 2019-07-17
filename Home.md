@@ -1,2234 +1,486 @@
-#!/usr/bin/env python
 # -*- coding: utf-8 -*-
-
-#act start
-from envi import bias
-
-import random
-
-import numpy as np
-
-import tensorflow as tf
-
-from collections import deque
-
-from skimage.color import rgb2gray
-
-from skimage.transform import resize
-
-from keras.models import Model
-
-from keras.layers import Conv2D, Flatten, Dense, Input, Lambda, concatenate
-
-from keras import backend as K
-
-import time
-
-
-
-class Actor:
-
-    def __init__(self,
-
-                 args,
-
-                 queues,
-
-                 number,
-
-                 sess,
-
-                 tData,
-
-                 vData,
-
-                 param_copy_interval=400,
-
-                 send_size=50,                  # Send () transition to shared queue in a time.
-
-                 #action_interval=4,
-                 action_interval=1,
-
-                 #no_op_steps=30, # Maximum number of "do nothing" actions to
-                 #be performed by the agent at the start of an episode
-                 no_op_steps=4,
-
-
-                 epsilon=0.4,
-
-                 alpha=4,
-
-                 anealing=False,
-
-                 no_anealing_steps=20000,
-
-                 anealing_steps=1000000,
-
-                 initial_epsilon=1.0,
-
-                 final_epsilon=0.1):
-
-
-
-        self.queue = queues[0]
-
-        self.param_queue = queues[1]
-
-        self.env_name = args.env_name
-
-        self.num_episodes = args.num_episodes
-
-        self.num_actors = args.num_actors
-
-        self.frame_width = args.frame_width
-
-        self.frame_height = args.frame_height
-
-        self.state_length = args.state_length
-
-        self.n_step = args.n_step
-
-        self.gamma = args.gamma
-
-        self.gamma_n = self.gamma ** self.n_step
-
-        self.state_size = args.state_size
-
-        self.param_copy_interval = param_copy_interval
-
-        self.send_size = send_size
-
-        self.action_interval = action_interval
-
-        self.no_op_steps = no_op_steps
-
-        self.epsilon = epsilon
-
-        self.alpha = alpha
-
-        self.reward_clipping = args.reward_clipping
-
-        self.anealing = anealing
-
-        self.no_anealing_steps = no_anealing_steps
-
-        self.anealing_steps = anealing_steps
-
-        self.network_path = args.network_path
-
-        self.step_limit = args.step_limit
-
-
-        # 環境の作成
-        dummy = bias()
-        self.env = dummy.make(tData, vData, args.env_name)
-
-        dummy_2 = bias()
-        self.test_env = dummy.make(tData, vData, args.env_name + 'test')
-
-        #print('create env')
-
-        self.num = number
-
-        self.num_actions = 5 #self.env.action_space.n
-
-        #stopを選択しているが停止しない
-
-        self.t = 0
-
-        self.repeated_action = 0
-
-        self.total_reward = 0
-
-        self.total_q_max = 0
-
-        self.total_loss = 0
-
-        self.duration = 0
-
-        self.episode = 0
-
-
-        
-        if not self.anealing:
-
-            self.epsilon = self.epsilon ** (1 + (self.num / (self.num_actors - 1)) * self.alpha) if self.num_actors != 1 else self.epsilon
-
-        else:
-
-            self.epsilon = initial_epsilon
-
-            self.epsilon_step = (initial_epsilon - final_epsilon) / anealing_steps
-
-
-        self.local_memory = deque(maxlen=self.send_size * 2)
-
-        self.buffer = []
-
-        self.R = 0
-
-        self.s, self.q_values, q_network = self.build_network()
-
-        self.q_network_weights = self.bubble_sort_parameters(q_network.trainable_weights)
-
-        self.st, self.target_q_values, target_network = self.build_network()
-        self.target_network_weights = self.bubble_sort_parameters(target_network.trainable_weights)
-
-        self.a, self.y, self.q, self.error = self.td_error_op()
-
-        learner_params = self.param_queue.get()
-
-        shapes = self.get_params_shape(learner_params)
-
-        self.ph_list = [tf.placeholder(tf.float32, shape=shapes[i]) for i in range(len(shapes))]
-
-        self.target_ph_list = [tf.placeholder(tf.float32, shape=shapes[i]) for i in range(len(shapes))]
-
-        self.obtain_q_parameters = [self.q_network_weights[i].assign(self.ph_list[i]) for i in range(len(self.q_network_weights))]
-
-        self.obtain_target_parameters = [self.target_network_weights[i].assign(self.target_ph_list[i]) for i in range(len(self.target_network_weights))]
-
-        self.sess = sess
-
-        self.sess.run(tf.global_variables_initializer())
-
-        self.sess.run([self.obtain_q_parameters,self.obtain_target_parameters],
-                      feed_dict=self.create_feed_dict(learner_params))
-
-
-    def create_feed_dict(self, learner_params):
-
-        feed_dict = {}
-
-        for i in range(len(learner_params[0])):
-
-            feed_dict[self.ph_list[i]] = learner_params[0][i]
-
-            feed_dict[self.target_ph_list[i]] = learner_params[1][i]
-
-        return feed_dict
-
-
-    def get_params_shape(self, learner_params):
-
-        shapes = []
-
-        for p in learner_params[0]:
-
-            shapes.append(p.shape)
-
-        return shapes
-
-
-    def bubble_sort_parameters(self, arr):
-
-        change = True
-
-        while change:
-
-            change = False
-
-            for i in range(len(arr) - 1):
-
-                if arr[i].name > arr[i + 1].name:
-
-                    arr[i], arr[i + 1] = arr[i + 1], arr[i]
-
-                    change = True
-
-        return arr
-
-
-    def td_error_op(self):
-        
-        a = tf.placeholder(tf.int64, [None])
-
-        y = tf.placeholder(tf.float32, [None])
-
-        q = tf.placeholder(tf.float32, [None,None])
-
-        # Convert action to one hot vector.  shape=(BATCH_SIZE, num_actions)
-        a_one_hot = tf.one_hot(a, self.num_actions, 1.0, 0.0)
-
-        # shape = (BATCH_SIZE,)
-        q_value = tf.reduce_sum(tf.multiply(q, a_one_hot), reduction_indices=1)
-
-        # Clip the error, the loss is quadratic when the error is in (-1, 1),
-        # and linear outside of that region
-        error = tf.abs(y - q_value)
-
-        return a, y, q, error
-
-
-    def build_network(self):
-        l_input = Input(shape=(4,12,)) 
-
-        fltna = Flatten()(l_input)
-        fltn = Dense(64, activation='relu', name="in")(fltna)
-        v = Dense(64, activation='relu', name="dense_v1")(fltn)
-        v = Dense(1, name="dense_v2")(v)
-        adv = Dense(64, activation='relu', name="dense_adv1")(fltna)
-        adv = Dense(self.num_actions, name="dense_adv2")(adv)
-        y = concatenate([v,adv])
-
-        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        model = Model(input=l_input,output=l_output)
-
-        s = tf.placeholder(tf.float32, [None, 4,12])
-        q_values = model(s)
-
-        return s, q_values, model
-
-
-    def preprocess(self, observation, last_observation):
-
-        processed_observation = np.array(observation[2:])
-
-        return np.reshape(processed_observation, (1,self.state_size))        #return np.reshape(processed_observation, (1, self.frame_width,
-                                                                             #self.frame_height))
-
-    def get_action_and_q(self, state):
-
-        action = self.repeated_action
-
-        q = self.q_values.eval(feed_dict={self.s: [np.float32(state)]}, session=self.sess)
-        #action_interval = 1なのですべてtrue
-        if self.t % self.action_interval == 0:
-
-            if self.epsilon >= random.random():
-
-                action = random.randrange(self.num_actions)
-
-            else:
-
-                action = np.argmax(q[0])
-
-            self.repeated_action = action
-
-        return action, q[0]
-
-    def get_squeeze_action_and_q(self, state):
-
-        action = self.repeated_action
-
-        q = self.q_values.eval(feed_dict={self.s: [np.float32(state)]}, session=self.sess)
-        action = 4
-
-        self.repeated_action = action
-
-        return action, q[0]
-
-    def get_initial_state(self, observation, last_observation):
-
-        processed_observation = np.array(observation[2:])
-
-        #次元数を合わせるため同じものを4回並べる
-        state = [processed_observation for _ in range(self.state_length)]
-
-        return np.stack(state, axis=0)
-
-
-    def get_action_at_test(self, state):
-
-        action = self.repeated_action
-
-        if self.t % self.action_interval == 0:
-
-            if random.random() <= 0.05:
-
-                action = random.randrange(self.num_actions)
-
-            else:
-                action = np.argmax(self.q_values.eval(feed_dict={self.s: [np.float32(state)]}))
-
-            self.repeated_action = action
-
-        self.t += 1
-
-        return action
-
-
-
-    def get_sample(self, n):
-
-        s, a, _, _, _, q = self.buffer[0]
-
-        _, _, _, s_, done, q_ = self.buffer[n - 1]
-
-        return s, a, self.R, s_, done, q, q_
-
-
-    def getAllQvaluesforDebug(self, episode, best_only=False):
-        
-        observation = self.test_env.reset(True)
-
-        STEP_LIMIT = 50
-        currentStep = 0
-        terminal = False
-
-        for _ in range(self.no_op_steps):       
-            last_observation = observation
-            # Do nothing
-            observation, _, _, _ = self.test_env.step(4) 
-            #あるいは、ランダム動作
-            #observation, _, _, _ = self.env.step(random.randint(0,5))
-
-        state = self.get_initial_state(observation, last_observation)
-
-        with open(self.network_path + 'act=' + str(self.num) + '_Eval.txt','a') as fs:
-            fs.write('=============================start====================================== \n')
-            fs.write('episode=,' + str(episode) + ',debug start\n')
-
-        while(currentStep < STEP_LIMIT):
-            
-            while not terminal:
-                last_observation = observation
-
-                best_action = []
-                best_action = self.get_best_action(state)
-
-                observation, reward_ori, terminal, _ = self.test_env.step(best_action)
-
-                self.test_env.render(episode,currentStep,self.network_path + 'act=' + str(self.num) + '_Eval.txt',0)
-
-                with open(self.network_path + 'act=' + str(self.num) + '_Eval.txt','a') as fs:
-                     fs.write('episode:,' + str(episode) + ',steps:,' + str(currentStep) + ',selected_action:,' + str(best_action) + ',reward_ori:,' + str(reward_ori) + '\n')
-
-                with open(self.network_path + 'act=' + str(self.num) + '_Eval.txt','a') as fs:
-                    if terminal:
-                        if reward_ori > 0:
-                            fs.write('episode=,' + str(episode) + ',success,reward=,' + str(reward_ori) + '\n')
-                            fs.write('==============================complete===================================== \n')
-                            return 1,0
-
-                        else:
-                            fs.write('episode=,' + str(episode) + ',failed(stop or OutOfRange),reward=,' + str(reward_ori) + '\n')
-                            fs.write('==============================complete===================================== \n')
-                            return 0,1
-
-                processed_observation = self.preprocess(observation, last_observation)
-
-                next_state = np.append(state[1:, :], processed_observation, axis=0)
-
-                state = next_state
-    
-            currentStep += 1
-
-        with open(self.network_path + 'act=' + str(self.num) + '_Eval.txt','a') as fs:
-            fs.write('episode=,' + str(episode) + ',failed(not Goal),reward=,' + str(reward_ori) + '\n')
-            fs.write('==============================complete===================================== \n')
-
-        return 0,1
-
-
-    def get_best_action(self, state):
-
-        best_actions = self.q_values.eval(feed_dict={self.s: [np.float32(state)]})
-
-        best_action = np.argmax(best_actions)
-
-        return best_action
-
-
-
-    def evaluation(self,episode):
-        i = 0
-        EVAL_NUM = 100
-        s_num = 0
-        f_num = 0
-
-        for i in range(EVAL_NUM):
-            s,f = self.getAllQvaluesforDebug(i,True)
-            s_num += s
-            f_num += f
-
-        with open(self.network_path + 'act=' + str(self.num) + '_Eval(summary).txt','a') as fs:
-            fs.write('episode=,' + str(episode) + ',complete/failed=,' + str(s_num) + ',/,' + str(f_num) + ',percent=,' + str(s_num/EVAL_NUM) + '\n')
-
-
-    def run(self):# , server):
-        eps_per_render = round(self.num_episodes / 2000,0)
-        
-        print('process actor' + str(self.num) + 'train start')
-        i = 0
-        for i in range(self.num_episodes):
-
-            #if i % eps_per_render == 0:
-                #評価用
-                #self.evaluation(i)
-
-            isSqueeze = False
-            terminal = False
-
-            observation = self.env.reset()
-            last_observation = observation
-            for _ in range(self.no_op_steps):
-
-                last_observation = observation
-                #stop => done = Trueになってしまうが、見ていないため問題ない 
-                observation, _, _, _ = self.env.step(4)  # Do nothing
-
-            state = self.get_initial_state(observation, last_observation)
-
-            start = time.time()
-
-            if i % eps_per_render == 0:
-                    self.env.render(i,0, self.network_path + '_act_' + str(self.num) + '_train.txt' ,self.num)
-
-            steps = 0
-            while not terminal:
-
-                last_observation = observation
-
-                if isSqueeze:
-                    action, q = self.get_squeeze_action_and_q(state)
-                    #isSqueeze = False
-                else:
-                    action, q = self.get_action_and_q(state)
-
-                observation, reward_ori, terminal, r_args = self.env.step(action)
-                if self.num_episodes / 5 > i:
-                    if (r_args.isOverThreashold == True) and (random.random() > 0.2):
-                        #isSqueeze = True
-                        isSqueeze = False
-                        #print('squeeze\n')
-
-                steps += 1
-
-                #ひたすら動作し続ける場合はここで落とす
-                if self.step_limit != 0:
-                    if self.step_limit < steps:
-                        terminal = True
-                        reward_ori = -1
-
-                reward = reward_ori
-                if self.reward_clipping:
-                    reward = np.sign(reward_ori)
-                                        
-                processed_observation = self.preprocess(observation, last_observation)
-
-                next_state = np.append(state[1:, :], processed_observation, axis=0)
-
-                #n-step bootstrap taret用のバッファにためる
-                self.buffer.append((state, action, reward, next_state, terminal, q))
-
-                self.R = round((self.R + reward * self.gamma_n) / self.gamma,3)
-
-                # n-step transition
-                if terminal:      # terminal state
-                    if i % eps_per_render == 0:
-                        with open(self.network_path + '_act_' + str(self.num) + '_train.txt','a') as fs:
-                            fs.write("---------------- complete ----------------")
-
-                    if isSqueeze:
-                        text = 'EPISODE: {0:6d} / ACTOR: {1:3d} / TOTAL_STEPS: {2:8d} / STEPS: {3:5d} / EPSILON: {4:.5f} / REWARD: {5:3.0f} / SQUEEZE: {6:3d}\n'.format(self.episode + 1, self.num, self.t, self.duration, self.epsilon, reward, 1)
-                    else:
-                        text = 'EPISODE: {0:6d} / ACTOR: {1:3d} / TOTAL_STEPS: {2:8d} / STEPS: {3:5d} / EPSILON: {4:.5f} / REWARD: {5:3.0f} / SQUEEZE: {6:3d}\n'.format(self.episode + 1, self.num, self.t, self.duration, self.epsilon, reward, 0)
-                    print(text)
-
-                    with open(self.network_path + '_act_' + str(self.num) + 'history.txt','a') as fs:
-                        fs.write(text)
-
-                    isSqueeze = False
-
-                    while len(self.buffer) > 0:
-
-                        n = len(self.buffer)
-    
-                        # self.bufferの最初と最後の要素を取得する。)popではない。
-                        # bufferの構造[state,action,reward,next_state,terminal, q-value(networkのeval結果)]
-                        # [n_step*terminal][7?]
-                        # get_sampleで出てくるrはself.Rのであることに注意
-                        s, a, r, s_, done, q, q_ = self.get_sample(n)
-
-                        self.local_memory.append((s, a, r, s_, done, q, q_))
-
-                        # R = (R - reward) / gamma
-                        #ここで計算されたRは次ループ時の"r"に相当する。=>ローカルメモリに追加される。
-                        #terminalまでに得た報酬の総和Rから、即時報酬を引いていく。各行動に対する価値の分配
-                        self.R = round((self.R - self.buffer[0][2]) / self.gamma,3)
-
-                        #スタート→ゴールまで段々とRを計算していく感じ
-                        self.buffer.pop(0)
-
-                    self.R = 0
-
-
-                if len(self.buffer) >= self.n_step:
-
-                    # self.buffer[0]とself.buffer[引数-1]の情報を取得する。
-                    # 現在地とnstep先の遷移状態を得る。
-                    s, a, r, s_, done, q, q_ = self.get_sample(self.n_step)
-
-                    self.local_memory.append((s, a, r, s_, done, q, q_))
-
-                    self.R = self.R - self.buffer[0][2]
-
-                    self.buffer.pop(0)
-
-
-                # Add experience and priority to remote memory
-
-                if len(self.local_memory) > self.send_size:
-
-                    state_batch = []
-
-                    action_batch = []
-
-                    reward_batch = []
-
-                    next_state_batch = []
-
-                    terminal_batch = []
-
-                    q_batch = []
-
-                    qn_batch = []
-
-
-                    for _ in range(self.send_size):
-                        #先に入ったものから取り出す（スタート→ゴールの順）
-                        data = self.local_memory.popleft()
-
-                        state_batch.append(data[0])
-
-                        action_batch.append(data[1])
-
-                        reward_batch.append(data[2])
-
-                        next_state_batch.append(data[3])
-
-                        terminal_batch.append(data[4])
-
-                        q_batch.append(data[5])
-
-                        qn_batch.append(data[6])
-
-
-                    terminal_batch = np.array(terminal_batch) + 0
-
-                    # shape = (BATCH_SIZE, num_actions)
-                    target_q_values_batch = self.target_q_values.eval(feed_dict={self.st: np.float32(np.array(next_state_batch))}, session=self.sess)
-
-                    # DDQN
-                    #1番q値が大きいものを選択
-                    actions = np.argmax(qn_batch, axis=1)
-
-                    #各行動に対するq値を取得
-                    target_q_values_batch = np.array([target_q_values_batch[i][action] for i, action in enumerate(actions)])
-
-                    # shape = (BATCH_SIZE,)
-                    y_batch = reward_batch + (1 - terminal_batch) * self.gamma_n * target_q_values_batch
-
-
-
-                    error_batch = self.error.eval(feed_dict={
-                        self.s: np.float32(np.array(state_batch)),
-
-                        self.a: action_batch,
-
-                        self.q: q_batch,
-
-                        self.y: y_batch
-
-                    }, session=self.sess)
-
-
-
-                    send = [(state_batch[i],action_batch[i],reward_batch[i],next_state_batch[i],terminal_batch[i]) for i in range(self.send_size)]
-
-                    self.queue.put((send,error_batch))
-
-                #update state
-                state = next_state
-
-                self.t += 1
-
-                if self.t % self.param_copy_interval == 0:
-
-                    while self.param_queue.empty():
-
-                        print('Actor {} is wainting for learner params coming'.format(self.num))
-
-                        time.sleep(4)
-
-                    learner_params = self.param_queue.get()
-
-                    self.sess.run([self.obtain_q_parameters,self.obtain_target_parameters],
-                                  feed_dict=self.create_feed_dict(learner_params))
-
-
-
-                if self.anealing and self.anealing_steps + self.no_anealing_steps > self.t >= self.no_anealing_steps:
-
-                    self.epsilon -= self.epsilon_step
-
-
-
-                self.total_reward += reward_ori
-                self.total_q_max += np.max(self.q_values.eval(feed_dict={self.s: [np.float32(state)]}, session=self.sess))
-
-                self.duration += 1
-
-                if i % eps_per_render == 0:
-                    self.env.render(i,steps, self.network_path + '_act_' + str(self.num) + '_train.txt' ,self.num)
-
-
-            elapsed = time.time() - start
-
-
-            #if i % eps_per_render == 0:
-                #text = 'EPISODE: {0:6d} / ACTOR: {1:3d} / TOTAL_STEPS: {2:8d} / STEPS: {3:5d} / EPSILON: {4:.5f} / TOTAL_REWARD: {5:3.0f} / MAX_Q_AVG: {6:2.4f} / STEPS_PER_SECOND: {7:.1f}'.format(self.episode + 1, self.num, self.t, self.duration, self.epsilon,
-
-                #    self.total_reward, self.total_q_max / float(self.duration),
-
-                #    self.duration / elapsed)
-
-
-            #print(text)
-
-
-            with open(self.env_name + '_output.txt','a') as f:
-
-                f.write(text + "\n")
-
-
-            self.total_reward = 0
-
-            self.total_q_max = 0
-
-            self.total_loss = 0
-
-            self.duration = 0
-
-            self.episode += 1
-
-
-
-        print("Actor", self.num, "episodes" , i ,"is Over.")
-
-        time.sleep(0.5)
-
-
-# act EOF
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-#learner start
-
-import os
-
-from envi import bias
-
-import random
-
-import numpy as np
-
-import tensorflow as tf
-
-from collections import deque
-
-from keras.models import Model
-
-from keras.layers import Conv2D, Flatten, Dense, Input, Lambda, concatenate
-
-from keras import backend as K
-
-import time
-
-from sumtree import SumTree
-
-
-
-
-
-class Memory:   # stored as ( s, a, r, s_ ) in SumTree
-
-    e = 0.0
-
-    a = 0.6
-
-
-
-    def __init__(self, capacity):
-
-        self.tree = SumTree(capacity)
-
-        self.max_p = 1
-
-
-
-    def _getPriority(self, error):
-
-        return (error + self.e) ** self.a
-
-
-
-    def length(self):
-
-        return self.tree.write
-
-
-
-    def add(self, sample, error):
-
-        p = self._getPriority(error)
-
-        self.tree.add(p, sample)
-
-
-
-    def add_p(self, p, sample):
-
-        self.tree.add(p, sample)
-
-
-
-    def sample(self, n):
-
-        batch = []
-
-        idx_batch = []
-
-        #セグメントをバッチサイズで決める
-        segment = self.tree.total() / n
-
-
-
-        for i in range(n):
-
-            a = segment * i
-
-            b = segment * (i + 1)
-
-
-            s = random.uniform(a, b)
-
-            (idx, p, data) = self.tree.get(s)
-
-            batch.append(data)
-
-            idx_batch.append(idx)
-
-
-
-        return batch, idx_batch
-
-
-
-    def update(self, idx, error):
-
-        p = self._getPriority(error)
-
-        if p > self.max_p:
-
-            self.max_p = p
-
-        self.tree.update(idx, p)
-
-
-
-    def update_batch(self, idx_batch, error_batch):
-
-        p_batch = self._getPriority(error_batch)
-
-        if np.max(p_batch) > self.max_p:
-
-            self.max_p = np.max(p_batch)
-
-        self.tree.update_batch(idx_batch, p_batch)
-
-
-
-
-class Learner:
-
-    def __init__(self,
-
-                 args,
-
-                 queues,
-
-                 sess,
-
-                 tData,
-
-                 vData,
-
-                 #target_update_interval=2500,
-                 target_update_interval=1000,
-
-                 # memory_remove_interval=100,
-                 memory_remove_interval=50,
-                 batch_size=512,
-
-                 lr=0.00025 / 4,
-
-                 save_interval=500,
-                 #save_interval=50000,
-
-                 print_interval=100,
-
-                 #max_queue_no_added=2000
-                 #Queueが空になる現象がX回起きたら終了
-                 max_queue_no_added=10000):
-
-
-        time.sleep(5)
-
-        self.env_name = args.env_name
-
-        self.load = args.load
-
-        self.save_network_path = args.network_path
-
-        self.replay_memory_size = args.replay_memory_size
-
-        self.initial_memory_size = args.initial_memory_size
-
-        self.frame_width = args.frame_width
-
-        self.frame_height = args.frame_height
-
-        self.state_length = args.state_length
-
-        # self.n_step = args.n_step
-
-        # self.gamma = args.gamma
-
-        self.gamma_n = args.gamma ** args.n_step
-
-        self.state_size = args.state_size
-
-        self.queue = queues[0]
-
-        self.param_queue = queues[1]
-
-        self.target_update_interval = target_update_interval
-
-        self.memory_remove_interval = memory_remove_interval
-
-        self.batch_size = batch_size
-
-        self.lr = lr
-
-        self.save_interval = save_interval
-
-        self.print_interval = print_interval
-
-        self.max_queue_no_added = max_queue_no_added
-
-        self.no_added_count = 0
-
-        self.step_limit = args.step_limit
-
-        self.remote_memory = Memory(self.replay_memory_size)
-
-        self.num_actions = 5 #envi.make(args.env_name).action_space.n
-
-        self.t = 0
-
-        self.total_time = 0
-
-        self.queue_not_changed_count = 0
-
-        # Parameters used for summary
-        self.total_reward = 0
-
-        self.total_q_max = 0
-
-        self.total_loss = 0
-
-        self.duration = 0
-
-        self.episode = 0
-
-        #weightだけ読み込む
-        #model.load_weights()
-
-        #weightだけ保存
-        #model.save_weights()
-
-        #パターン2
-        #from keras.models import load_model
-        #import keras.backend as K
-
-        #def loss_function(ytrue, ypred):
-            #return  K.maximum(K.sign(ytrue), 0) * (ytrue - ypred)**2
-
-        #新しいバージョン
-        #model = load_model("model.h5", custom_objects={'loss_function': loss_function})
-
-        #自作を読み込む場合パターン1##　古いバージョン
-        #model = load_model("model.h5", {"Scaling": Scaling}) #Scalingはクラス、
-        ###
-
-        
-
-        #from keras.callbacks import ModelCheckpoint
-        #自作callback
-        #callbacks = []
-        #callbacks.append(いろいろ)
-        #callbacks.append(いろいろ)
-        #callbacks.append(いろいろ)
-        #model.fit(略, callbacks=callbacks)
-        #
-
-        #best only
-        # callbacks.append(ModelCheckpoint(filepath="model.best.h5", save_best_only=True))
-        #全周期の場合
-        #callbacks.append(ModelCheckpoint(filepath="model.ep{epoch:02d}.h5"))
-
-        self.start = 0
-
-        self.tData = tData
-        self.vData = vData
-
-        with tf.variable_scope("learner_parameters", reuse=True):
-            self.s, self.q_values, q_network = self.build_network()
-        self.q_network_weights = self.bubble_sort_parameters(q_network.trainable_weights)
-
-        # Create target network
-        with tf.variable_scope("learner_target_parameters", reuse=True):
-            self.st, self.target_q_values, self.target_network = self.build_network()
-        self.target_network_weights = self.bubble_sort_parameters(self.target_network.trainable_weights)
-
-        # Define target network update operation
-        self.update_target_network = [self.target_network_weights[i].assign(self.q_network_weights[i]) for i in range(len(self.target_network_weights))]
-
-        # Define loss and gradient update operation
-        self.a, self.y, self.error_abs, self.loss, self.grad_update, self.gv, self.cl = self.build_training_op(self.q_network_weights)
-
-        self.sess = sess
-
-        self.sess.run(tf.global_variables_initializer())
-
-        with tf.device("/cpu:0"):
-            #saved networkweighではない？
-            self.saver = tf.train.Saver(self.q_network_weights)
-            #self.saver = tf.train.Saver(self.save_network_path)
-            
-
-
-        # Load network
-
-        if self.load:
-            self.LoadModel(self.save_network_path)
-            
-            #読み込むだけではなくてコンパイルも必要か?
-            self.target_network.compile_model()
-
-            #チェックポイントでエラーになるため削除(6/7)
-            #self.load_network()
-
-        params = self.sess.run((self.q_network_weights, self.target_network_weights))
-
-        while not self.param_queue.full():
-
-            self.param_queue.put(params)
-
-        # Initialize target network
-
-        self.sess.run(self.update_target_network)
-
-
-    #移植
-    def CopyModel(self, model1, model2):
-        model1.saveModel(TEMP_MODEL_FILE_NAME)
-        model2.loadModel(TEMP_MODEL_FILE_NAME)
-
-
-    def LoadModel(self, filePath):
-        #既存モデルがあれば読み込む
-        if(os.path.exists(filePath)):
-            self.SimpleLoadModel(filePath)
-            #if(os.path.exists(STRONGEST_MODEL_NAME)):
-            #    strongestDualNet.loadModel(STRONGEST_MODEL_NAME)
-            #    print('LOAD MODEL2',flush=True)
-            #else:
-            #    strongestDualNet.loadModel(MODEL_FILE_NAME)
-            #    print('LOAD MODEL',flush=True)
-            print('LOAD MODEL complete',flush=True)
-        else:
-            # 初回は子機配布用にモデルファイルを作成しておく
-            print('LOAD MODEL not found',flush=True)
-            self.target_network.saveModel(filePath)
-            
-
-    #self."network"→build後のnetworkのこと。
-    def SimpleLoadModel(self, filePath):
-        del self.target_network.model
-        self.target_network.model = load_model(fileName)
-
-
-    def SaveModel(self, filePath):
-        self.target_network.model.save(fileName)
-
-
-    def bubble_sort_parameters(self, arr):
-
-        change = True
-
-        while change:
-
-            change = False
-
-            for i in range(len(arr) - 1):
-
-                if arr[i].name > arr[i + 1].name:
-
-                    arr[i], arr[i + 1] = arr[i + 1], arr[i]
-
-                    change = True
-
-        return arr
-
-    def build_network(self):
-        l_input = Input(shape=(4,12,)) 
-
-        fltna = Flatten()(l_input)
-        fltn = Dense(64, activation='relu', name="in_")(fltna)
-        v = Dense(64, activation='relu', name="dense_v1_")(fltn)
-        v = Dense(1, name="dense_v2_")(v)
-        adv = Dense(64, activation='relu', name="dense_adv1_")(fltna)
-        adv = Dense(self.num_actions, name="dense_adv2_")(adv)
-
-        y = concatenate([v,adv])
-
-        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        model = Model(input=l_input,output=l_output)
-        #print('learner' + 'model generate comp')
-
-        s = tf.placeholder(tf.float32, [None, 4,12])
-        q_values = model(s)
-
-        return s, q_values, model
-
-
-    def huber_loss(self, x, delta=1.0):
-
-        return tf.where(tf.abs(x) < delta,
-
-            tf.square(x) * 0.5,
-
-            delta * (tf.abs(x) - 0.5 * delta))
-
-
-    def build_training_op(self, q_network_weights):
-
-        a = tf.placeholder(tf.int64, [None])
-
-        y = tf.placeholder(tf.float32, [None])
-
-        # Convert action to one hot vector.  shape=(BATCH_SIZE, num_actions)
-        a_one_hot = tf.one_hot(a, self.num_actions, 1.0, 0.0)
-
-        # shape = (BATCH_SIZE,)
-        q_value = tf.reduce_sum(tf.multiply(self.q_values, a_one_hot), reduction_indices=1)
-
-        # Clip the error, the loss is quadratic when the error is in (-1, 1),
-        # and linear outside of that region
-
-        td_error = tf.stop_gradient(y) - q_value
-
-        errors = self.huber_loss(td_error)
-
-        loss = tf.reduce_mean(errors)
-
-        optimizer = tf.train.RMSPropOptimizer(self.lr, decay=0.95, epsilon=1.5e-7, centered=True)
-
-        grads_and_vars = optimizer.compute_gradients(loss, var_list=q_network_weights)
-
-        capped_gvs = [(grad if grad is None else tf.clip_by_norm(grad, clip_norm=40), var) for grad, var in grads_and_vars]
-
-        grad_update = optimizer.apply_gradients(capped_gvs)
-
-        return a, y, tf.abs(td_error), loss, grad_update ,grads_and_vars, capped_gvs
-
-
-    def load_network(self):
-
-        checkpoint = tf.train.get_checkpoint_state(self.save_network_path)
-
-        if checkpoint and checkpoint.model_checkpoint_path:
-
-            self.saver.restore(self.sess, checkpoint.model_checkpoint_path)
-
-            print('Successfully loaded atLearner: ' + checkpoint.model_checkpoint_path)
-
-        else:
-
-            print('Training new network atLearner...')
-
-
-    def run(self):#, server):
-      
-        if self.remote_memory.length() < self.initial_memory_size:
-            #メモリが一定数溜まるまでココ
-            print("Learner is Waiting... Replay memory have {} transitions".format(self.remote_memory.length()))
-
-            while not self.queue.empty():
-                #キュー(td_err)に何か入ってれば取り出す
-                t_error = self.queue.get()
-
-                for i in range(len(t_error[0])):
-                    #リモートメモリ(優先度木)に追加する
-                    self.remote_memory.add(t_error[0][i], t_error[1][i])
-
-            if not self.param_queue.full():
-                #フルになるまで再帰呼び出し
-                params = self.sess.run((self.q_network_weights, self.target_network_weights))
-                
-                while not self.param_queue.full():
-                    #満タンじゃなくなるまで取り出し
-                    self.param_queue.put(params)
-
-            time.sleep(4)
-
-            return self.run()
-
-
-
-        print("Learner Starts!")
-        #queue add数 < 2000
-        while self.no_added_count < self.max_queue_no_added:
-
-            start = time.time()
-
-            state_batch = []
-
-            action_batch = []
-
-            reward_batch = []
-
-            next_state_batch = []
-
-            terminal_batch = []
-
-            w_batch = []
-
-            if self.queue.empty():
-
-                self.no_added_count += 1
-
-            else:
-
-                self.no_added_count = 0
-
-                while not self.queue.empty():
-
-                    t_error = self.queue.get()
-
-                    for i in range(len(t_error[0])):
-
-                        self.remote_memory.add(t_error[0][i], t_error[1][i])
-
-            if not self.param_queue.full():
-
-                params = self.sess.run((self.q_network_weights, self.target_network_weights))
-
-                while not self.param_queue.full():
-
-                    self.param_queue.put(params)
-
-            minibatch, idx_batch = self.remote_memory.sample(self.batch_size)
-
-
-            #バッチデータ生成
-            for data in minibatch:
-
-                state_batch.append(data[0])
-
-                action_batch.append(data[1])
-
-                reward_batch.append(data[2])
-
-                next_state_batch.append(data[3])
-
-                terminal_batch.append(data[4])
-
-                self.total_q_max += np.max(self.q_values.eval(feed_dict={self.s: [np.float32(data[0])]},session=self.sess))
-
-            # Convert True to 1, False to 0
-
-            terminal_batch = np.array(terminal_batch) + 0
-
-            # shape = (BATCH_SIZE, num_actions)
-            target_q_values_batch = self.target_q_values.eval(feed_dict={self.st: np.float32(np.array(next_state_batch))}, session=self.sess)
-
-            # DDQN
-            actions = np.argmax(self.q_values.eval(feed_dict={self.s: np.float32(np.array(next_state_batch))}, session=self.sess), axis=1)
-
-            target_q_values_batch = np.array([target_q_values_batch[i][action] for i, action in enumerate(actions)])
-
-            # shape = (BATCH_SIZE,)
-
-            y_batch = reward_batch + (1 - terminal_batch) * self.gamma_n * target_q_values_batch
-
-            error_batch = self.error_abs.eval(feed_dict={
-                self.s: np.float32(np.array(state_batch)),
-
-                self.a: action_batch,
-
-                self.y: y_batch
-
-            }, session=self.sess)
-
-
-            loss, _ = self.sess.run([self.loss, self.grad_update], feed_dict={
-                self.s: np.float32(np.array(state_batch)),
-
-                self.a: action_batch,
-
-                self.y: y_batch
-
-            })
-
-            self.total_loss += loss
-
-            self.total_time += time.time() - start
-
-            # Memory update
-            [self.remote_memory.update(idx_batch[i],error_batch[i]) for i in range(len(idx_batch))]
-
-            self.t += 1
-
-
-            if self.t % self.print_interval == 0:
-
-                text_l = 'AVERAGE LOSS: {0:.5F} / AVG_MAX_Q: {1:2.4F} / LEARN PER SECOND: {2:.1F} / NUM LEARN: {3:5d}'.format(self.total_loss / self.print_interval, self.total_q_max / (self.print_interval * self.batch_size), self.print_interval / self.total_time, self.t)
-
-                print(text_l)
-
-                with open(self.env_name + '_output.txt','a') as f:
-
-                    f.write(text_l + "\n")
-
-                self.total_loss = 0
-
-                self.total_time = 0
-
-                self.total_q_max = 0
-
-
-
-            # Remove excess memory
-
-            # if self.t % self.memory_remove_interval == 0 and
-            # self.remote_memory.length() > self.replay_memory_size:
-
-            #     self.remote_memory.remove()
-
-
-
-            # Update target network
-            if self.t % self.target_update_interval == 0:
-
-                self.sess.run(self.update_target_network)
-
-
-
-            # Save network
-            if self.t % self.save_interval == 0:
-
-                #original
-                save_path = self.saver.save(self.sess, self.save_network_path , global_step=(self.t))
-                print('Successfully saved: ' + save_path)
-
-                #weightだけ保存
-                DIRECTORY_NAME = self.save_network_path + '\\' #os.path.dirname(os.path.abspath(__file__)) + '\\'
-                MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
-
-                self.q_values.save_weights(MODEL_FILE_NAME)
-
-                #あるいはこれ
-                #self.q_values.model.save_weights(MODEL_FILE_NAME)
-
-                #ここでこける
-                #DIRECTORY_NAME = self.save_network_path + '\\' #os.path.dirname(os.path.abspath(__file__)) + '\\'
-                #MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
-                #self.target_q_values.saveModel(MODEL_FILE_NAME)
-
-                #チェックポイントと一緒に移植したSave modelも実行する
-                #self.SaveModel(self.save_network_path)
-
-
-        DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
-        MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
-        self.target_network.saveModel(MODEL_FILE_NAME)
-
-        print("The Learning is Over.")
-
-        time.sleep(0.5)
-
-
-# learner EOF
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-# agent start
-from envi import bias
-
-import random
-
-import numpy as np
-
-import tensorflow as tf
-
-from collections import deque
-
-from skimage.color import rgb2gray
-
-from skimage.transform import resize
-
-from keras.models import Model
-from keras.models import load_model
-
-from keras.layers import Conv2D, Flatten, Dense, Input, Lambda, concatenate
-
-from keras import backend as K
-
-import time
-
-import os
-
-
-class Agent:
-
-    def __init__(self,
-
-                 args,
-
-                 sess,
-
-                 tData,
-
-                 vData,
-
-                 #action_interval=4,
-                 action_interval=1,
-
-                 no_op_steps=4,                # Maximum number of "do nothing" actions to be performed by the
-                                               # agent at the start of an episode
-                 test_epsilon=0.05):
-
-        self.env_name = args.env_name
-
-        self.load = args.load
-
-        self.save_network_path = args.network_path
-
-        self.num_episodes = args.num_episodes
-
-        self.num_actors = args.num_actors
-
-        self.frame_width = args.frame_width
-
-        self.frame_height = args.frame_height
-
-        self.state_length = args.state_length
-
-        self.n_step = args.n_step
-
-        self.gamma = args.gamma
-
-        self.gamma_n = self.gamma ** self.n_step
-
-        self.state_size = args.state_size
-
-        self.test_epsilon = test_epsilon
-
-        self.action_interval = action_interval
-
-        self.no_op_steps = no_op_steps
-
-        self.step_limit = args.step_limit
-
-        self.num = 0
-
-        DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
-        MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
-        self.loadedModel = load_model(MODEL_FILE_NAME, custom_objects={'huberloss': huberloss})
-       
-        # 環境の作成
-        dummy = bias()
-        self.env = dummy.make(tData, vData, args.env_name)
-
-        self.num_actions = 5 #self.env.action_space.n
-
-        self.t = 0
-
-        self.repeated_action = 0
-
-        with tf.variable_scope("learner_parameters", reuse=True):
-            self.s, self.q_values, self.q_network = self.build_network()
-
-        #各層毎に名前順でパラメタのソートを行う。(意図??)
-        #新しいロード方法ではこれは不要か？
-        self.q_network_weights = self.bubble_sort_parameters(q_network.trainable_weights)
-
-        self.sess = sess
-
-        self.sess.run(tf.global_variables_initializer())
-
-        #デバイスを指定して処理を実行
-        with tf.device("/cpu:0"):
-            #コメントにはSaverがうまく動かないとの記載あり
-            self.saver = tf.train.Saver(self.q_network_weights)
-
-        # Load network
-        if self.load:
-            #weightだけ保存
-            DIRECTORY_NAME = self.save_network_path + '\\' #os.path.dirname(os.path.abspath(__file__)) + '\\'
-            MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
-
-            self.q_values.load_weights(MODEL_FILE_NAME)
-            
-            #self.q_network_weights.load_weights(MODEL_FILE_NAME)
-            #ダメだったらこれ
-            #self.q_values.load_weights(MODEL_FILE_NAME)
-            #あるいはこれ
-            #self.q_network.model.load_weights(MODEL_FILE_NAME)
-
-            #compileが必要？？
-
-            #さらにダメだったら、build内のmodelに対してloadする
-
-
-    #チェックポイントのロード
-    def load_network(self):
-        #この辺でエラー
-        checkpoint = tf.train.get_checkpoint_state(self.save_network_path)
-
-        if checkpoint and checkpoint.model_checkpoint_path:
-            #この辺でエラー
-            self.saver.restore(self.sess, checkpoint.model_checkpoint_path)
-
-            print('Successfully loaded: ' + checkpoint.model_checkpoint_path)
-
-        else:
-
-            print('Training new network...')
-
-
-    def bubble_sort_parameters(self, arr):
-
-        change = True
-
-        while change:
-
-            change = False
-
-            for i in range(len(arr) - 1):
-                #nameがさすもの
-                if arr[i].name > arr[i + 1].name:
-
-                    arr[i], arr[i + 1] = arr[i + 1], arr[i]
-
-                    change = True
-
-        return arr
-
-
-    def build_network(self):
-        l_input = Input(shape=(4,12,)) 
-
-        fltna = Flatten()(l_input)
-        fltn = Dense(64, activation='relu', name="in_")(fltna)
-        v = Dense(64, activation='relu', name="dense_v1_")(fltn)
-        v = Dense(1, name="dense_v2_")(v)
-        adv = Dense(64, activation='relu', name="dense_adv1_")(fltna)
-        adv = Dense(self.num_actions, name="dense_adv2_")(adv)
-
-        y = concatenate([v,adv])
-
-        l_output = Lambda(lambda a: K.expand_dims(a[:, 0], -1) + a[:, 1:] - tf.stop_gradient(K.mean(a[:,1:],keepdims=True)), output_shape=(self.num_actions,))(y)
-        model = Model(input=l_input,output=l_output)
-
-        s = tf.placeholder(tf.float32, [None, 4,12])
-        q_values = model(s)
-
-        return s, q_values, model
-
-
-    def preprocess(self, observation, last_observation):
-        processed_observation = np.array(observation[2:])
-
-        return np.reshape(processed_observation, (1,self.state_size))        #return np.reshape(processed_observation, (1, self.frame_width,
-                                                                             #self.frame_height))
-
-
-    def get_action_and_q(self, state):
-
-        action = self.repeated_action
-
-        q = self.q_values.eval(feed_dict={self.s: [np.float32(state)]}, session=self.sess)
-
-        if self.t % self.action_interval == 0:
-
-            if self.epsilon >= random.random():
-
-                action = random.randrange(self.num_actions)
-
-            else:
-
-                action = np.argmax(q[0])
-
-            self.repeated_action = action
-
-        return action, q[0]
-
-
-    def get_initial_state(self, observation, last_observation):
-        processed_observation = np.array(observation[2:])
-
-        #これまでの状態から最新の4状態について取得する。
-        state = [processed_observation for _ in range(self.state_length)]
-
-        return np.stack(state, axis=0)
-
-
-    def get_action_at_test(self, state):
-
-        action = self.repeated_action
-
-        if self.t % self.action_interval == 0:
-
-            if random.random() <= self.test_epsilon:
-
-                action = random.randrange(self.num_actions)
-
-            else:
-                actions = self.q_values.eval(feed_dict={self.s: [np.float32(state)]})
-
-                #ちゃんと読み込めているか確認したい
-                print('debug act worth=' + str(actions))
-                print(str(actions))
-
-                action = np.argmax(actions)
-
-            self.repeated_action = action
-
-        self.t += 1
-
-
-
-        return action
-
-# test_agt EOF
-
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-#env start
-from PIL import Image
-import os
+# Main.py
+from __future__ import print_function
+
+from RN42 import RN42
+from time import sleep
+import RPi.GPIO as GPIO
 import sys
-import random
-import numpy as np
-import matplotlib.pyplot as plt
-import argparse
-
-class bias(object):
-    def make(self, tData, vData, env_name="", targetRate = 0.995):
-        self.env_name = env_name
-        self.targetRate = targetRate
-        self.width = 15
-        self.height = 8
-        self.channel = 6
-        self.additionalChannel = 6
-        self.index_teacher = 5
-        self.field_all = []
-        self.field = []
-        self.test_fields = []
-        self.renderData = []
-        self.reward = 0
-        self.done = False
-        self.action_space = 5
-        self.selectedAction = 0
-
-        self.currentState = []
-        self.threshold = 0.995
-        self.currentMax = 0
-        self.currentTarget = []
-        self.oldState = []
-        self.is_overRange = False
-        
-        self.reward_not_target = -1
-        self.reward_out_range = -1
-        self.reward_continue = 0
-        self.reward_complete = 1
-        self.history = []
-
-        self.field_all = np.array(tData)
-        self.test_fields = np.array(vData)
-
-        self.reset()
-
-        return self
-
-    def reset(self,isChangeMap=True, isTest=False):
-        self.is_overRange = False
-        self.done = False
-        self.history = []
-
-        if isChangeMap:
-            self.currentTarget = []
-
-            if isTest == True:
-                self.field = np.array(self.test_fields[random.randint(0,len(self.test_fields) - 1)])
-            else:
-                index = random.randint(0,len(self.field_all) - 1)
-                self.field = np.array(self.field_all[index])
-
-        x = random.randint(0,self.width - 1)
-        y = random.randint(0,self.height - 1)
-        # ch0~4
-        
-        self.currentState = []
-        self.currentState.append(x)
-        self.currentState.append(y)
-        
-        for i in self.field[x,y]:
-            self.currentState.append(i)
-
-        #前回との差分を追加(centerも入れる。)
-        for j in range(self.additionalChannel):
-            self.currentState.append(0)
-        self.oldState = np.array(self.currentState)
-
-        if isChangeMap:
-            #thresholdの設定
-            self.set_threashold()
-
-        return self.currentState
-
-
-    def set_threashold(self, point=None):
-
-        disp = []
-        tmpMax = 0.0
-        self.currentMax = 0.0
-        for y in range(self.height):
-            x_list = []
-            for x in range(self.width):
-                x_list.append(self.field[x,y,self.index_teacher])
-            tmpMax = max(x_list)
-            if tmpMax > self.currentMax:
-                self.currentMax = tmpMax
-
-        self.threshold = self.currentMax * self.targetRate
-
-        #set targetList
-        for y in range(self.height):
-            x_list = []
-            for x in range(self.width):
-                a = self.field[x,y,self.channel - 1]
-                if self.field[x,y,self.channel - 1] > self.threshold:
-                    x_list.append([x,y])
-            self.currentTarget.extend(x_list)
-
-
-
-    def render(self,episode, step, filePath='', number=0):
-        np.set_printoptions(threshold=np.inf,suppress=True)
-        np.set_printoptions(linewidth=150)
-        #外に出たのかどうかを目視したい
-        self.renderData = np.array([
-                       ['__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__'],
-                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
-                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
-                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
-                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
-                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
-                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
-                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
-                       ['__','□','□','□','□','□','□','□','□','□','□','□','□','□','□','□','__'],
-                       ['__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__']])
-
-        copy_currentTarget = []
-
-        for copy_currentTarget in self.currentTarget:
-            self.renderData[int(copy_currentTarget[1])+1,int(copy_currentTarget[0])+1] = '■'
-
-        copy_history = []
-        for copy_history in self.history:
-            self.renderData[int(copy_history[0]+1),int(copy_history[1])+1] = copy_history[2]
-
-        if self.renderData[int(self.currentState[1]+1),int(self.currentState[0])+1] == '■':
-            self.renderData[int(self.currentState[1]+1),int(self.currentState[0])+1] = '◎'
-        else:
-            if self.selectedAction != 4:
-                self.renderData[int(self.currentState[1]+1),int(self.currentState[0])+1] = '○'
-
-        with open(filePath,'a') as f:
-            f.write('actNumber:' + str(number) + ',episode:' + str(episode) + ',step:' + str(step) + '\n')
-            f.write(str(self.renderData) + '\n')
-
-        np.set_printoptions(threshold=1000,suppress=True)
-
-        return self.get_renderData()
-
-
-    def get_renderData(self):
-        return self.format_array()
-
-
-    def format_array(self):
-        n = len(self.renderData) - 1
-        ret = "FIELD_DATA_,"
-        for i, x in enumerate(self.renderData):
-            if i != 0:
-                ret += ' '
-            ret += ', '.join(['{}'.format(xx) for xx in x])
-            if i != n:
-                ret += '\n'
-        return ret
-
-
-
-    def get_reward(self, actNum):
-        reward = self.reward_continue
-        #0708 学習速度向上のため、センサ値が閾値以上になっているかのフラグを追加
-        isOverThreashold = False
-        is_completed = False
-
-        #0702 stop = done,かつ判定
-        if self.currentState[self.index_teacher + 2] > self.threshold:
-            isOverThreashold = True
-
-        if actNum == 4:
-            is_completed = True
-
-            if isOverThreashold:
-                reward = self.reward_complete                
-            else:
-                 reward = self.reward_not_target   
-                 
-        return reward, is_completed, isOverThreashold
-
-
-
-    def step(self, act):
-        tmpState = np.array(self.currentState)
-        self.selectedAction = act
-
-        #0708 学習速度向上のため、センサ値が閾値以上になっているかのフラグを追加
-        parser = argparse.ArgumentParser()
-        parser.add_argument('--isOverThreashold', type=bool, default=False, help='false:not goal position / true:goal position')
-        args = parser.parse_args()
-
-        #既に範囲外にも関わらず入ってきたら強制的にoutofRange
-        if self.is_overRange == True:
-            # print('out of range old')
-            self.reward = self.reward_out_range
-            self.done = True
-            return self.currentState, self.reward, self.done, args
-        
-        # range 判定必須
-        #tmpState[0] = X軸, [1] = Y軸
-        #※historyに追加されるのは[y,x,act]の順
-        if act == 0:
-            tmp = [tmpState[1],tmpState[0],"→"]
-            self.history.append(tmp)    
-            tmpState[0] += 1
-
-        elif act == 1:
-            tmp = [tmpState[1],tmpState[0],"←"]
-            self.history.append(tmp)
-            tmpState[0] -= 1
-        elif act == 2:
-            tmp = [tmpState[1],tmpState[0],"↓"]
-            self.history.append(tmp)
-            tmpState[1] += 1
-        elif act == 3:
-            tmp = [tmpState[1],tmpState[0],"↑"]
-            self.history.append(tmp)
-            tmpState[1] -= 1
-        elif act == 4:
-            tmp = [tmpState[1],tmpState[0],"●"]
-            self.history.append(tmp)
-            tmpState[0] += 0
-            tmpState[1] += 0
-
-        # update後の値 0 < x < width , 0 < y < height
-        if tmpState[0] <= (self.width-1) and tmpState[0] >= 0 and tmpState[1] <= (self.height-1) and tmpState[1] >= 0:
-            self.is_overRange = False
-        else:
-            # print('out of range')
-            self.is_overRange = True
-            self.reward = self.reward_out_range
-            self.done = True
-            return self.currentState, self.reward, self.done, args
-
-        #ここで内部ステータスを更新する
-        nextState = np.zeros(14)
-        nextState[0] = tmpState[0]
-        nextState[1] = tmpState[1]
-        nextState[2:8] = np.array(self.field[int(tmpState[0]),int(tmpState[1])][0:6])
-
-        # 差分
-        nextState[8] = nextState[2] - tmpState[2]
-        nextState[9] = nextState[3] - tmpState[3]
-        nextState[10] = nextState[4] - tmpState[4]
-        nextState[11] = nextState[5] - tmpState[5]
-        nextState[12] = nextState[6] - tmpState[6]
-        nextState[13] = nextState[7] - tmpState[7]
-
-        self.oldState = np.array(self.currentState)
-        self.currentState = np.array(nextState)
-
-        self.reward, self.done, args.isOverThreashold = self.get_reward(act)
-
-         #例えば (0~12まで) self.currentState[:13], self.reward, self.done
-        return self.currentState, self.reward, self.done, args
-
-
-    #train中のそれぞれのactパラメータ確認用
-    def SetDebugDeg(self, x,y):
-        #0708 学習速度向上のため、センサ値が閾値以上になっているかのフラグを追加
-        parser = argparse.ArgumentParser()
-        parser.add_argument('--isOverThreashold', type=bool, default=False, help='false:not goal position / true:goal position')
-        args = parser.parse_args()
-
-        debugState = np.array(self.currentState)
-
-        nextState = np.zeros(14)
-        nextState[0] = x
-        nextState[1] = y
-        nextState[2:8] = np.array(self.field[int(x),int(y)][0:6])
-
-        nextState[8] = nextState[2] - debugState[2]
-        nextState[9] = nextState[3] - debugState[3]
-        nextState[10] = nextState[4] - debugState[4]
-        nextState[11] = nextState[5] - debugState[5]
-        nextState[12] = nextState[6] - debugState[6]
-        nextState[13] = nextState[7] - debugState[7] 
-
-        self.currentState = np.array(nextState)
-
-        self.reward, self.done, args.isOverThreashold  = self.get_reward()
-
-        #例えば (0~12まで) self.currentState[:13], self.reward, self.done
-        return self.currentState, self.reward, self.done, args
-
-#end envi
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
-#参考サイト
-#https://qiita.com/omuram/items/bb7d463d8177cb395bb7
-
-#main start
-
-import os
-
-import multiprocessing as mp
-
-import tensorflow as tf
-
-import numpy as np
-
-import argparse
-
 import time
+import datetime
 
-from envi import bias
+class Main:
+    #""" Main Class """
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(27,GPIO.IN)
 
-import random
+    # Setting & Connect
+    ras = RN42("ras", "00:06:66:8C:D5:EA", 1)
+    ras.connectBluetooth(ras.bdAddr,ras.port)
 
-from loadData import load
-
-
-from act import Actor
-
-from learner import Learner
-
-
-
-def actor_work(args, queues, num, tData, vData):
-
-    # with tf.device('/cpu:0'):
-
-    sess = tf.InteractiveSession()
-
-    actor = Actor(args, queues, num, sess, tData, vData, param_copy_interval=2000, send_size=200)
-
-    actor.run()
-
-
-
-def leaner_work(args, queues, tData, vData):
-
-    # with tf.device('/gpu:0'):
-
-    sess = tf.InteractiveSession()
-
-    leaner = Learner(args, queues, sess, tData, vData, batch_size=126)
-
-    leaner.run()
-
-
-
-# Train Mode
-
-if __name__ == '__main__':
-
-    ld = load(4)
-    tData, vData = ld.getAllData()
-
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument('--num_actors', type=int, default=4, help='number of Actors')
-
-    parser.add_argument('--env_name', type=str, default='himawari-v0', help='_')
-
-    parser.add_argument('--train', type=int, default=1, help='train mode or test mode')
-
-    parser.add_argument('--test_gui', type=int, default=0, help='decide whether you use GUI or not in test mode')
-
-    parser.add_argument('--load', type=int, default=0, help='loading saved network')
-
-    parser.add_argument('--network_path', type=str, default=0, help='used in loading and saving (default: \'Output\saved_networks/<env_name>\')')
-
-    #parser.add_argument('--replay_memory_size', type=int, default=2000000, help='replay memory size')
-    parser.add_argument('--replay_memory_size', type=int, default=2000000, help='replay memory size')
+    time.sleep(2)
+    print("Entering main loop now",end='\n')
+    retryCount = 0
     
-    #parser.add_argument('--initial_memory_size', type=int, default=20000, help='Learner waits until replay memory stores this number of transition')
-    parser.add_argument('--initial_memory_size', type=int, default=20000, help='Learner waits until replay memory stores this number of transition')
-    
-    #parser.add_argument('--num_episodes', type=int, default=10000, help='number of episodes each agent plays')
-    parser.add_argument('--num_episodes', type=int, default=50000, help='number of episodes each agent plays')
-
-    #parser.add_argument('--frame_width', type=int, default=84, help='width of input frames')
-    parser.add_argument('--frame_width', type=int, default=14, help='width of input frames')
-
-    #parser.add_argument('--frame_height', type=int, default=84, help='height of input frames')
-    parser.add_argument('--frame_height', type=int, default=7, help='height of input frames')
-
-    #parser.add_argument('--state_length', type=int, default=4, help='number of input frames')
-    parser.add_argument('--state_length', type=int, default=4, help='number of input frames')
-
-    
-    #通常のDQNでは、次の状態へのstepで得られる報酬と次の状態でのQ値の和が、その状態でのQ値の目標値としていた。
-    #それをn-step先までの累積報酬とn-step先でのQ値の和にしたものが multi-step bootstrap target
-    #nステップ先までの遷移を格納するBufferを作成し、nステップ先まで溜まったら累積報酬を計算してローカルメモリにpushするという感じです。
-    parser.add_argument('--n_step', type=int, default=3, help='n step bootstrap target')
-
-    parser.add_argument('--gamma', type=float, default=0.99, help='discount factor')
-
-    parser.add_argument('--state_size', type=int, default=12, help='6 + diff(6)')
-    
-    parser.add_argument('--reward_clipping', type=int, default=1, help='1=sign(r_ori), 0=r_ori')
-
-    parser.add_argument('--step_limit', type=int, default=99, help='0:no limit, 1~:limit')
-    #引数として与えたい
-    #parser.add_argument('--data', type=float, default=allData, help='loadData')
-
-    args = parser.parse_args()
-
-    if args.network_path == 0:
-        args.network_path = 'Output\saved_networks/' + args.env_name
-
-    if not args.load:
-        #assert not os.path.exists('saved_networks/'+args.env_name), 'Saved network already exists.'
-        tmp = 0
-        while(True):
-            if os.path.exists('Output\saved_networks' + str(tmp) + '/'+args.env_name):
-                args.network_path = 'Output\saved_networks' + str(tmp) + '/' + args.env_name
-            else:
-                args.network_path = 'Output\saved_networks' + str(tmp) + '/' + args.env_name
-                break
-            tmp = tmp + 1
-    else:
-        tmp = 0
-        while(True):
-            if os.path.exists('Output\saved_networks' + str(tmp) + '/'+args.env_name):
-                args.network_path = 'Output\saved_networks' + str(tmp) + '/' + args.env_name
-            else:
-                #最後のパスを利用するため。
-                args.network_path = 'Output\saved_networks' + str(tmp-1) + '/' + args.env_name
-                break
-            tmp = tmp + 1
-
-        if not os.path.exists(args.network_path):
-            print('not found networkfolder')
-
-
-
-    if not os.path.exists(args.network_path):
-        os.makedirs(args.network_path)
-
-    
-    if args.train:
-        assert not os.path.exists(args.network_path+'_output.txt'), 'Output file already exists. Change file name.'
-
-   
-
-
-
-
-    if args.train:
-
-        transition_queue = mp.Queue(100)
-
-
-
-        param_queue = mp.Queue(args.num_actors)
-
-        ps = [mp.Process(target=leaner_work, args=(args, (transition_queue, param_queue), tData, vData))]
-
-
-
-        for i in range(args.num_actors):
-
-            ps.append(mp.Process(target=actor_work, args=(args, (transition_queue, param_queue), i, tData,vData)))
-
-
-
-        for p in ps:
-            print('process start')
-            p.start()
-
-            time.sleep(0.5)
-
-
-
-        for p in ps:
-            print('process join')
-            p.join()
-
-
-    
-    # Test Mode
+    while 1:
+        data = ''
+        retryCount = 0
         
-    else:
+        while 1:
+            try:
+                ras.sock.send("1,XY," + str(80) + "," + str(70))
+                time.sleep(4)
+                
+                while 1:
+                    data += ras.sock.recv(1024)
+                    print(data, end='\n')
+                    if data.find('\n') > 0:                           
+                        break                       
+                    time.sleep(0.5)
+                           
+                print(data, end="")
+                
+                time.sleep(1)
 
-        from test_agt import Agent
+                if data != "retry":
+                    retryCount += 1
+                    print("retry part:" + str(retryCount), end='\n')
+                else:
+                    data = ''
+                    break
+                                    
+            except KeyboardInterrupt:
+                ras.disconnect(ras.sock)
 
-        bi = bias()
-        env = bi.make(tData, vData, args.env_name)
+---------------------------------
 
-        sess = tf.InteractiveSession()
+# -*- coding: utf-8 -*-
+# RN42.py
+from time import sleep
+import sys
+import bluetooth
 
-        agent = Agent(args, sess, tData, vData)
+class RN42:
+    def __init__(self, name, addr, num):
+        """ Arduino with RN42"""
+        self.__name = name     #Set Name
+        self.__bdAddr = addr   #the address form the Arduino RN42
+        self.__port = num      #Connect Port (RaspberryPi  to Arduino)
+        self.__sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM) #config
 
-        t = 0
+    @property
+    def name(self):
+        pass
+    @name.getter
+    def name(self):
+        return self.__name
+    @name.setter
+    def name(self,name):
+        self.__name = name
 
-        total_reward = 0
+    @property
+    def bdAddr(self):
+        pass
+    @bdAddr.getter
+    def bdAddr(self):
+        return self.__bdAddr
+    @bdAddr.setter
+    def bdAddr(self,value):
+        self.__bdAddr = value
+        return
 
-        for episode in range(100):
+    @property
+    def port(self):
+        pass
+    @port.getter
+    def port(self):
+        return self.__port
+    @port.setter
+    def port(self,value):
+        self.__port = value
+        return
 
-            terminal = False
+    @property
+    def sock(self):
+        pass
+    @sock.getter
+    def sock(self):
+        return self.__sock
+    @sock.setter
+    def sock(self, value):
+        self.__sock = value
+    def reConnect(self, addr, num):
+        self.__bdAddr = addr   #the address form the Arduino RN42
+        self.__port = num      #Connect Port (RaspberryPi  to Arduino)
+        self.__sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM) #config
+
+    def connectBluetooth(self, bdAddr, port):
+        while(1):
+            try:
+                print self.__name + " : Connect......"
+                self.__sock.connect((bdAddr,port))
+                sleep(2)
+                print self.__name + " : Successful Connected!!!"
+                break
+            except bluetooth.BluetoothError :
+                print self.name + " : connecting failed"
+                print "try connecting"
+                self.reConnect(bdAddr, port)
+                sleep(0.5)
+            except KeyboardInterrupt:
+                break
+
+    def disConnect(self,sock):
+        sock.close() 
+--------------------------------
+
+#include <SoftwareSerial.h>
+#include <VarSpeedServo.h>
+
+//縺ｾ縺壹�ｯ繝ｩ繝ｳ繝�繝�蜍穂ｽ懊〒繧ゅ�∝虚縺丈ｻ慕ｵ�縺ｿ繧剃ｽ懊ｋ
+
+VarSpeedServo actuatorX;
+VarSpeedServo actuatorY;
+
+#define  DEBUG 0 //1:debug mode
+
+#define SERVO_STEP  10  //DEG
+#define STABILIZATION_TIME 1800  //ms
+#define SEQUENCE_INTERVAL  1000  //ms
+#define ADC_AVERAGING_POINTS  5.00000f
+#define ADC_CHANNEL 5
+#define ADC_VOLTS 5.00000f
+#define ADC_RESOLUTION  1023.00000f
+
+#define ERROR_FLOAT -1.0f
+#define ERROR_INT -1
+
+#define DIRECTION_X 'X'
+#define DIRECTION_Y 'Y'
+#define DIRECTION_XY 'XY'
+#define INDEX_STATE 0
+#define INDEX_DIRECTION 1
+#define INDEX_CONTROL_VALUE_X 2
+#define INDEX_CONTROL_VALUE_Y 3
+#define BAUDRATE_DEBUG  9600
+
+int adcArray[] = {0,1,2,3,4};
+
+enum STATE
+{
+  STATE_IDLE = 0,
+  STATE_MANUAL_RUNNING = 1,
+  STATE_AUTO_RUNNING = 2,
+  STATE_TEST = 3,
+};
+
+STATE currentState = STATE_IDLE;
+char* command;
+String str_cmd;
+
+void setup()
+{// put your setup code here, to run once:
+   // for debug
+  Serial.begin(BAUDRATE_DEBUG);
+  
+  Serial.print("Initialize.");
+  
+  actuatorX.attach(11,544,2600);
+  actuatorY.attach(10);//,544,2600);
+  Serial.print(".");
+
+  actuatorX.write(0,60,true);
+  actuatorY.write(50,60,true);
+  Serial.print(".");
+
+  delay(1000);
+  actuatorX.detach();
+  actuatorY.detach();
+  Serial.print(".");
+  
+  BLESerial_Init();
  
-            observation = env.reset(True)
+  Serial.println(" complete!!");
+}
 
-            for _ in range(agent.no_op_steps):
+void loop()
+{
+  // put your main code here, to run repeatedly:
+  switch(currentState)
+  {
+    case STATE_IDLE:
+      Command_Idle();
+    break;
+    
+    case STATE_AUTO_RUNNING:
+      Serial.println("Start Auto Run Mode");
+      Command_AutoRun();
+    break;
 
-                last_observation = observation
+    //for debug
+    case STATE_MANUAL_RUNNING:
+      Serial.println("Start Manual Run Mode");
+      Command_ManualRun();
+    break;
 
-                observation, _, _, _ = env.step(4)  # Do nothing
+    //for debug
+    case STATE_TEST:
+      Serial.println("Start Test Run Mode");
+      Command_Test();
+    break;
+  }
+  
+  delay(SEQUENCE_INTERVAL);
+}
 
-            state = agent.get_initial_state(observation, last_observation)
+void Command_Idle()
+{
+  str_cmd = BLESerial_Read();
+  char* rCommand = str_cmd.c_str();
+  String c;
+  
+  //遨ｺ繝�繝ｼ繧ｿ縺ｯ辟｡隕悶☆繧九◆繧�
+  if(rCommand[0] != '\0')
+  {
+    if(rCommand[INDEX_STATE] == '1')
+    {
+      currentState = STATE_MANUAL_RUNNING;
+    }
+    else if(rCommand[INDEX_STATE] == '2')
+    {
+      currentState = STATE_AUTO_RUNNING;     
+    }
+    else if(rCommand[INDEX_STATE] == '3')
+    {
+      currentState = STATE_TEST;
+    }
+    
+    command = rCommand;
+    c = rCommand;
+    Serial.print("Recv Command : ");
+    Serial.println(c);
+  }
+}
 
-            with open(args.network_path + '\_evaluation.txt','a') as f:
-                f.write('---------start---------' + '\n')
-                f.write('episode:' + str(episode) + ',initialState:' + str(state) + '\n')
 
-            while not terminal:
+void Command_AutoRun()
+{
+  for(int degX = 0; degX < 150; degX +=SERVO_STEP)
+  {
+#if DEBUG
+    Serial.print("Write degX = ");
+  Serial.println(degX);
+#endif
 
-                last_observation = observation
+    actuatorX.attach(11,544,2600);
+    if(degX == 0)
+    {
+      actuatorX.write(50,60,true);
+    }
+    actuatorX.write(degX,60,true);
+    delay(STABILIZATION_TIME);
+    actuatorX.detach();
+    
+    for(int degY = 50; degY < 130; degY +=SERVO_STEP)
+    {
+#if DEBUG
+    Serial.print("Write degY = ");
+    Serial.println(degY);
+#endif
 
-                action = agent.get_action_at_test(state)
+      actuatorY.attach(10);//,544,2600);
 
-                observation, reward, terminal, _ = env.step(action)
+      actuatorY.write(degY,60,true);
+      delay(STABILIZATION_TIME);
+      actuatorY.detach();
+      String s = BLESerial_Read();
+      char* rCommand = s.c_str();
+      if(rCommand[0] == 'c')
+      {
+        currentState = STATE_IDLE;
+        Serial.println("Cancel");
+        return;
+      }
+      
+      String responseWord = GetADCValue();
+      String header = String(degX) + "," + String(degY) + ",";
+      
+      Serial.print("response : ");
+      Serial.println(header + responseWord);
+      
+      BLESerial_Write(header + responseWord);
+    }
+  }
+}
 
-                with open(args.network_path + '\_evaluation.txt','a') as f:
-                    f.write('episode:' + str(episode) + ',steps:' + str(t) + ',selected_action:' + str(action) + ',reward:' + str(reward) + ',state' + str(state) + '\n')
+String GetADCValue()
+{
+  int adc = 0;
+  String responseWord;
+  String sTmp;
+  
+  for(int iCh = 0; iCh < ADC_CHANNEL; iCh++)
+  {   
+    for(int cnt = 0; cnt < ADC_AVERAGING_POINTS; cnt++)
+    {
+      adc = analogRead(adcArray[iCh]);
+    }
+    
+  //蟷ｳ蝮�縺吶ｋ縺ｨ譯∬誠縺｡縺吶ｋ縺溘ａADC遨咲ｮ怜�､繧偵◎縺ｮ縺ｾ縺ｾ蜃ｺ蜉帙☆繧九ｈ縺�縺ｫ螟画峩
+    sTmp = adc;//((adc/ADC_AVERAGING_POINTS) * ADC_VOLTS / ADC_RESOLUTION);
+#if DEBUG
+    Serial.print("Ch(ADC)[");
+    Serial.print(iCh);
+    Serial.print("] : value =");
+    Serial.println(sTmp);
+#endif
+    responseWord += sTmp;
+    if(iCh != ADC_CHANNEL-1)
+    {
+      responseWord += ",";
+    }
+  }
+  
+  return responseWord;
+}
 
 
-                env.render(episode,t,args.network_path + '\_evaluation.txt',0)
+/*--------------------*/
+/*      Utility       */
+/*--------------------*/
+float StringToFloat(String s)
+{
+  float result;
+  char *ErrPtr;
+  
+  if(s=="") return ERROR_FLOAT;
+  result=strtod(s.c_str(),&ErrPtr);
+  if(*ErrPtr=='\0') {
+    return result;
+  } else {
+    return ERROR_FLOAT;
+  }
+}
 
-                processed_observation = agent.preprocess(observation, last_observation)
+#define SIZE_INDEX  4
 
-                state = np.append(state[1:, :], processed_observation, axis=0)
-                #state =np.append(state[1:, :, :], processed_observation, axis=0)
+//vector縺檎┌縺�蝣ｴ蜷�
+bool split_no_vector(char* chr, int str_size, char del, String retVal[SIZE_INDEX]) {
+  String subStr;
+  int index = 0;
 
-                total_reward += reward
+  for (int i = 0; i < str_size; i++) {
+    //del縺ｯ1byte螟画鋤縺悟ｿ�隕√°繧ゅ��
+    //Serial.println(command[i]);
+    if (command[i] == del) {
+      
+      if (index >= SIZE_INDEX)
+      {
+        return false;
+      }
 
-                t += 1
+      retVal[index++] = subStr;
+      //Serial.println(subStr);
+      subStr = "";
+    }
+    else {
+      subStr += command[i];
+    }
+  }
 
-            with open(args.network_path + '\_evaluation.txt','a') as f:
-                f.write('episode:' + str(episode) + ',steps:' + str(t) + ',total_reward:' + str(total_reward) + '\n')
-                f.write('---------finish---------' + '\n')
+  //譛�蠕後�ｮ隕∫ｴ�縺ｯ縺薙％縺ｧ縲�
+  if (index >= SIZE_INDEX)
+  {
+    return false;
+  }
 
-            with open(args.network_path + '\_evaluationSummary.txt','a') as f:
-                f.write('episode:' + str(episode) + ',steps:' + str(t) + ',total_reward:' + str(total_reward) + '\n')
-            
-            text = 'EPISODE: {0:6d} / STEPS: {1:5d} / EPSILON: {2:.5f} / TOTAL_REWARD: {3:3.0f}'.format(
+  retVal[index] = subStr;
+  return true;
+}
+/*  菴ｿ逕ｨ譁ｹ豕�
+    //vector譛ｪ菴ｿ逕ｨ譎�
+    std::string s_list[3];
+    bool isComplete = split_no_vector(chr, sizeof(chr), del, s_list);
+    if (isComplete == false)
+    {
+      std::cout << "out of range error" << std::endl;
+    }
+    else
+    {
+      for (int i = 0; i < 3; i++)
+      {
+        std::cout << s_list[i] << std::endl;
+      }
+    }
+*/
 
-                episode + 1, t, agent.test_epsilon, total_reward)
 
-            print(text)
+/*------------------------*/
+/*  debug 竊� 螳滄°逕ｨ       */
+/*------------------------*/
+void Command_ManualRun()
+{
+  String s_list[SIZE_INDEX];
+  char splitter = ',';
+  String str = str_cmd;
+  char* cstr = new char[str.length() + 1]; // 繝｡繝｢繝ｪ遒ｺ菫�
+  cstr = &str[0];
+  
+  split_no_vector(cstr, str.length(), splitter, s_list);
 
-            total_reward = 0
+  if (s_list[1] == DIRECTION_X)
+  {
+    Serial.print("Write degX = ");
+    float fdeg = StringToFloat(s_list[2]);
+    Serial.println(fdeg);
+    actuatorX.write(fdeg, 30, true);
+  }
+  else if (s_list[1] == DIRECTION_Y)
+  {
+    Serial.print("Write degY = ");
+    float fdeg = StringToFloat(s_list[2]);
+    Serial.println(fdeg);
+    //req. conversion degToPulse
+    actuatorY.write(fdeg, 30, true);
+  }
+  else if (s_list[1] == DIRECTION_XY)
+  {//繝舌ャ繝輔ぃ縺ｫ�ｼ代▽縺ｾ縺ｧ縺励°蜈･繧後※縺�縺ｪ縺�縲�
+    float fdegX = StringToFloat(s_list[2]);
+    float fdegY = StringToFloat(s_list[3]);
+    Serial.print("Write degX = ");
+    Serial.print(fdegX);
+    Serial.print(", Write degY = ");
+    Serial.println(fdegY);
+  }
+  else
+  {
+    Serial.print("requenst Error:");
+    //Serial.println(s_list[0] + "," + s_list[1] + "," + s_list[2] + "," + s_list[3]);
+    BLESerial_Write("retry");
+  }
 
-            t = 0
+  delay(STABILIZATION_TIME);
 
-# main EOF
+  String responseWord = GetADCValue();
 
-#utlity
+  BLESerial_Write(responseWord);
 
-import matplotlib.pyplot as plt
-import os
+  currentState = STATE_IDLE;
+}
 
-SIZE_X = 150
-SIZE_Y = 115
-CHANNEL_NUM = 1
+void Command_Test()
+{
+  Serial.println("Write degX = 0");
+  Serial.println("Write degY = 0");
+  actuatorX.write(0,30,true);
+  actuatorY.write(0,30,true);
+  delay(2000);
 
-DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
-MODEL_FILE_NAME = DIRECTORY_NAME + 'model.h5'
-
-def plotACC(hist):
-    plt.plot(
-        hist.history['acc'],
-        "o-",
-        label = 'accuracy')
-
-    plt.plot(
-        hist.history['val_acc'],
-        "o-",
-        label = 'val_acc')
-
-    plt.title('model accuracy')
-    plt.xlabel('epochs')
-    plt.ylabel('accuracy')
-    plt.legend(loc = 'lower right')
-    plt.show()
-
-def plotLoss(hist):
-    plt.plot(
-        hist.history['loss'],
-        "o-",
-        label = 'loss')
-
-    plt.plot(
-        hist.history['val_loss'],
-        "o-",
-        label = 'val_loss')
-
-    plt.title('model loss')
-    plt.xlabel('epochs')
-    plt.ylabel('loss')
-    plt.legend()
-    plt.show()
-
-def plotHistory(hist):
-    plotACC(hist)
-    plotLoss(hist)
-
-#utility
+  Serial.println("Write degX = 180");
+  Serial.println("Write degY = 180");
+  actuatorX.write(180,30,true);
+  actuatorY.write(90,30,true);
+  delay(2000);
+ 
+  currentState = STATE_IDLE;
+}
