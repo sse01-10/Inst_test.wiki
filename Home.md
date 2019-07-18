@@ -1,5 +1,5 @@
+#!/usr/bin/env python
 # -*- coding: utf-8 -*-
-# Main.py
 from __future__ import print_function
 
 from RN42 import RN42
@@ -8,479 +8,313 @@ import RPi.GPIO as GPIO
 import sys
 import time
 import datetime
+import random
 
 class Main:
-    #""" Main Class """
-    GPIO.setmode(GPIO.BCM)
-    GPIO.setup(27,GPIO.IN)
 
-    # Setting & Connect
-    ras = RN42("ras", "00:06:66:8C:D5:EA", 1)
+    # args[1] : run mode (0 = random mode, 1 = ai mode, 2 = debug mode)
+    args = sys.argv
+
+    MODE_RAMDOM = 0
+    MODE_AI = 1
+    MODE_DEBUG = 2
+
+    WAIT_SEND = 4
+    WAIT_RECV = 0.5
+    WAIT_RETRY = 1
+
+    # ----- IO Settings -----
+    # Please check io configuration
+    GPIO_POUT_LED_RED = 26
+    GPIO_POUT_LED_BLUE = 27
+    GPIO_PIN_COLLECT = 28
+    GPIO_PIN_PREDICT = 29
+
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(GPIO_PIN_COLLECT,GPIO.IN)
+    GPIO.setup(GPIO_POUT_LED_RED,GPIO.OUT)
+    GPIO.setup(GPIO_POUT_LED_BLUE,GPIO.OUT)
+
+
+    # ----- BLE Settings -----
+    # Please change your MAC address
+    BLE_DEVICE_MAC_ADDRESS = "00:06:66:8C:D5:EA"
+    PORT_NUM = 1
+    RECV_SIZE = 128 #1024
+
+    # Connection part
+    ras = RN42("ras", BLE_DEVICE_MAC_ADDRESS, PORT_NUM)
     ras.connectBluetooth(ras.bdAddr,ras.port)
 
     time.sleep(2)
-    print("Entering main loop now",end='\n')
-    retryCount = 0
-    
-    while 1:
-        data = ''
+    print("Initialize complete!",end='\n')
+
+    if args[1] == MODE_RAMDOM:
+        print("Selected random mode", end='\n')
+
+    elif args[1] == MODE_AI:
+        print("Selected ai mode", end='\n')
+
+    elif args[1] == MODE_DEBUG:
+        print("Selected debug mode", end='\n')
+        self.debugMode()
+    else:
+        print("Invalid args", end='\n')
+
+    def get_sensor_data(self, pinNum):
         retryCount = 0
-        
+        data = ''
+
+        while 1:
+            rawdata += ras.sock.recv(RECV_SIZE)
+            print(rawdata, end='\n')
+            if rawdata.find('\n') > 0:                           
+                break                       
+            
+            time.sleep(WAIT_RECV)               
+            #print(rawdata, end="")
+            
+            if rawdata != "retry":
+                retryCount += 1
+                print("retry part:" + str(retryCount), end='\n')
+
+                time.sleep(WAIT_RETRY)
+                
+        return rawdata
+
+    def set_degree_and_get_sensor(self, degX, degY, pinNum):
+        ras.sock.send("1,XY," + str(degX) + "," + str(degY),end='\n')
+        time.sleep(WAIT_SEND)
+
+        # get sensor data & retry
+        while 1:
+            data = self.get_sensor_data(GPIO_PIN_PREDICT)
+
+            if data == "retry":
+                ras.sock.send("1,XY," + str(degX) + "," + str(degY),end='\n')
+                time.sleep(WAIT_SEND)
+            else:
+                return data
+
+    def randomMode(self):
+        try:
+            self.env = Environment()
+
+            currentState = self.env.initialize()
+            print("Create env",end='\n')
+            print("update Deg (initial),X=," + str(currentState[0]) + ",Y=," + str(currentState[1]),end='\n')
+
+            sensorData = self.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
+            print("recv=," + sensorData, end='\n')
+
+            self.env.set_currentState(sensorData)
+            NN_input = self.env.get_NNInput()
+            print("NN_Input(initial),=," + NN_input,end='\n')
+
+            #copy 4dims
+            preprocessed_NN_input = utility.get_initial_state(NN_input)
+
+            while 1:
+                sensorData = ''
+                #NN_output = self.model.predict(feed_dict={self.s: [np.float32(preprocessed_NN_input)]})
+                #print(NN_output,end='\n')
+                #selectedAction = np.argmax(NN_output)
+
+                selectedAction = random.randint(0,5)
+                print("selectedAction,actNum=," + str(selectedAction),end='\n')
+
+                currentState, reward, done, _ = self.env.update_degree(selectedAction)
+                print("updateDeg,X=," + str(currentState[0]) + ",Y=," + str(currentState[1]),end='\n')
+
+                if done:
+                    if reward < 0:
+                        print("out of range / not over Theashold",end='\n')
+                    else:
+                        print("Complete",end='\n')
+                    break
+
+                #set degree and get sensor data
+                sensorData = self.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
+                print("recv=," + sensorData, end='\n')
+
+                #end while
+                NN_input = self.env.set_diffState(sensorData)
+                print("NN_Input,=," + NN_input,end='\n')
+
+                #copy 4dims
+                preprocessed_NN_input = self.env.preprocess(NN_input)
+                print("preprocessed_NN_input,=," + NN_input,end='\n')
+
+        except KeyboardInterrupt:
+            ras.disconnect(ras.sock)
+
+    def debugMode(self):
         while 1:
             try:
-                ras.sock.send("1,XY," + str(80) + "," + str(70))
-                time.sleep(4)
-                
-                while 1:
-                    data += ras.sock.recv(1024)
-                    print(data, end='\n')
-                    if data.find('\n') > 0:                           
-                        break                       
-                    time.sleep(0.5)
-                           
-                print(data, end="")
-                
-                time.sleep(1)
+                sensorData = ''
 
-                if data != "retry":
-                    retryCount += 1
-                    print("retry part:" + str(retryCount), end='\n')
-                else:
-                    data = ''
-                    break
-                                    
+                #send fixed degree and get sensor data
+                sensorData = self.set_degree_and_get_sensor(80, 70, GPIO_PIN_PREDICT)
+                print("recv=," + sensorData, end='\n')
+
             except KeyboardInterrupt:
                 ras.disconnect(ras.sock)
 
----------------------------------
+#EOF
 
-# -*- coding: utf-8 -*-
-# RN42.py
-from time import sleep
-import sys
-import bluetooth
+class Environment:
+    self.state_size = 12
+    self.state_length = 4
+    self.ad_max = 1023.0
+    self.reward = 0
+    self.done = False
+    self.currentState = []
+    self.isOverRange = False
+    self.selectedAction = 0
+    self.currentDegX = 0
+    self.currentDegY = 0
+    self.XdegMin = 0
+    self.XdegMax = 14
+    self.YdegMin = 6
+    self.YdegMax = 14
 
-class RN42:
-    def __init__(self, name, addr, num):
-        """ Arduino with RN42"""
-        self.__name = name     #Set Name
-        self.__bdAddr = addr   #the address form the Arduino RN42
-        self.__port = num      #Connect Port (RaspberryPi  to Arduino)
-        self.__sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM) #config
+    def preprocess(self, observation):
+        return np.reshape(observation, (1,self.state_size))
 
-    @property
-    def name(self):
-        pass
-    @name.getter
-    def name(self):
-        return self.__name
-    @name.setter
-    def name(self,name):
-        self.__name = name
+    def get_initial_state(self, observation):
+        state = [observation for _ in range(self.state_length)]
 
-    @property
-    def bdAddr(self):
-        pass
-    @bdAddr.getter
-    def bdAddr(self):
-        return self.__bdAddr
-    @bdAddr.setter
-    def bdAddr(self,value):
-        self.__bdAddr = value
-        return
+        return np.stack(state, axis=0)
 
-    @property
-    def port(self):
-        pass
-    @port.getter
-    def port(self):
-        return self.__port
-    @port.setter
-    def port(self,value):
-        self.__port = value
-        return
+    def initialize(self):
+        self.reward = 0
+        self.isOverRange = False
+        self.done = False
+        self.currentDegX = 0
+        self.currentDegY = 0
 
-    @property
-    def sock(self):
-        pass
-    @sock.getter
-    def sock(self):
-        return self.__sock
-    @sock.setter
-    def sock(self, value):
-        self.__sock = value
-    def reConnect(self, addr, num):
-        self.__bdAddr = addr   #the address form the Arduino RN42
-        self.__port = num      #Connect Port (RaspberryPi  to Arduino)
-        self.__sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM) #config
+        return self.get_random_degree()
 
-    def connectBluetooth(self, bdAddr, port):
-        while(1):
-            try:
-                print self.__name + " : Connect......"
-                self.__sock.connect((bdAddr,port))
-                sleep(2)
-                print self.__name + " : Successful Connected!!!"
-                break
-            except bluetooth.BluetoothError :
-                print self.name + " : connecting failed"
-                print "try connecting"
-                self.reConnect(bdAddr, port)
-                sleep(0.5)
-            except KeyboardInterrupt:
-                break
+    def get_random_degree(self):
+        self.currentDegX = random.randint(XdegMin,XdegMax)
+        self.currentDegY = random.randint(YdegMin,YdegMax)
 
-    def disConnect(self,sock):
-        sock.close() 
---------------------------------
+        self.currentState = []
+        self.currentState.append(x)
+        self.currentState.append(y)
 
-#include <SoftwareSerial.h>
-#include <VarSpeedServo.h>
+        for i in range(self.state_size):
+            self.currentState.append(0)
 
-//縺ｾ縺壹�ｯ繝ｩ繝ｳ繝�繝�蜍穂ｽ懊〒繧ゅ�∝虚縺丈ｻ慕ｵ�縺ｿ繧剃ｽ懊ｋ
+        return self.currentState
 
-VarSpeedServo actuatorX;
-VarSpeedServo actuatorY;
+    #at first (not including diff)
+    def set_currentState(self, observation):
+        tmpState = np.array(self.currentState)
 
-#define  DEBUG 0 //1:debug mode
+        #normalize
+        tmpState[2:8] = (observation[0:6] / self.ad_max)
 
-#define SERVO_STEP  10  //DEG
-#define STABILIZATION_TIME 1800  //ms
-#define SEQUENCE_INTERVAL  1000  //ms
-#define ADC_AVERAGING_POINTS  5.00000f
-#define ADC_CHANNEL 5
-#define ADC_VOLTS 5.00000f
-#define ADC_RESOLUTION  1023.00000f
+        self.currentState = np.array(tmpState)
 
-#define ERROR_FLOAT -1.0f
-#define ERROR_INT -1
+        return self.currentState
 
-#define DIRECTION_X 'X'
-#define DIRECTION_Y 'Y'
-#define DIRECTION_XY 'XY'
-#define INDEX_STATE 0
-#define INDEX_DIRECTION 1
-#define INDEX_CONTROL_VALUE_X 2
-#define INDEX_CONTROL_VALUE_Y 3
-#define BAUDRATE_DEBUG  9600
+    #set state (including diff)
+    def set_diffState(self, nextObservation):
+        tmpState = np.array(self.currentState)
 
-int adcArray[] = {0,1,2,3,4};
+        nextState = np.zeros(14)
+        nextState[0] = tmpState[0]
+        nextState[1] = tmpState[1]
 
-enum STATE
-{
-  STATE_IDLE = 0,
-  STATE_MANUAL_RUNNING = 1,
-  STATE_AUTO_RUNNING = 2,
-  STATE_TEST = 3,
-};
+        #normalize
+        nextState[2:8] = (observation[0:6] / self.ad_max)
 
-STATE currentState = STATE_IDLE;
-char* command;
-String str_cmd;
+        #diff
+        nextState[8] = nextState[2] - tmpState[2]
+        nextState[9] = nextState[3] - tmpState[3]
+        nextState[10] = nextState[4] - tmpState[4]
+        nextState[11] = nextState[5] - tmpState[5]
+        nextState[12] = nextState[6] - tmpState[6]
+        nextState[13] = nextState[7] - tmpState[7]
 
-void setup()
-{// put your setup code here, to run once:
-   // for debug
-  Serial.begin(BAUDRATE_DEBUG);
-  
-  Serial.print("Initialize.");
-  
-  actuatorX.attach(11,544,2600);
-  actuatorY.attach(10);//,544,2600);
-  Serial.print(".");
+        self.currentState = np.array(nextState)
 
-  actuatorX.write(0,60,true);
-  actuatorY.write(50,60,true);
-  Serial.print(".");
+        return self.currentState
 
-  delay(1000);
-  actuatorX.detach();
-  actuatorY.detach();
-  Serial.print(".");
-  
-  BLESerial_Init();
- 
-  Serial.println(" complete!!");
-}
+    # reshape for NN input
+    def get_NNInput(self, isFirstPoint = False):
+        if isFirstPoint:
+            return np.array(self.currentState[2:14])
+        else:
+            return np.array(self.currentState[2:14])
 
-void loop()
-{
-  // put your main code here, to run repeatedly:
-  switch(currentState)
-  {
-    case STATE_IDLE:
-      Command_Idle();
-    break;
     
-    case STATE_AUTO_RUNNING:
-      Serial.println("Start Auto Run Mode");
-      Command_AutoRun();
-    break;
+    def update_degree(self, actNum):
+        tmpState = np.array(self.currentState)
+        self.selectedAction = act
 
-    //for debug
-    case STATE_MANUAL_RUNNING:
-      Serial.println("Start Manual Run Mode");
-      Command_ManualRun();
-    break;
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--isOverThreashold', type=bool, default=False, help='false:not goal position / true:goal position')
+        args = parser.parse_args()
 
-    //for debug
-    case STATE_TEST:
-      Serial.println("Start Test Run Mode");
-      Command_Test();
-    break;
-  }
-  
-  delay(SEQUENCE_INTERVAL);
-}
+        if self.isOverRange == True:
+            # print('out of range old')
+            self.reward = self.reward_out_range
+            self.done = True
+            return self.currentState, self.reward, self.done, args
+        
+        #tmpState[0] = Axis-X, [1] = Axis-Y
+        if act == 0:
+            tmp = [tmpState[1],tmpState[0],"right"]
+            self.history.append(tmp)    
+            tmpState[0] += 1
 
-void Command_Idle()
-{
-  str_cmd = BLESerial_Read();
-  char* rCommand = str_cmd.c_str();
-  String c;
-  
-  //遨ｺ繝�繝ｼ繧ｿ縺ｯ辟｡隕悶☆繧九◆繧�
-  if(rCommand[0] != '\0')
-  {
-    if(rCommand[INDEX_STATE] == '1')
-    {
-      currentState = STATE_MANUAL_RUNNING;
-    }
-    else if(rCommand[INDEX_STATE] == '2')
-    {
-      currentState = STATE_AUTO_RUNNING;     
-    }
-    else if(rCommand[INDEX_STATE] == '3')
-    {
-      currentState = STATE_TEST;
-    }
-    
-    command = rCommand;
-    c = rCommand;
-    Serial.print("Recv Command : ");
-    Serial.println(c);
-  }
-}
+        elif act == 1:
+            tmp = [tmpState[1],tmpState[0],"left"]
+            self.history.append(tmp)
+            tmpState[0] -= 1
+        elif act == 2:
+            tmp = [tmpState[1],tmpState[0],"down"]
+            self.history.append(tmp)
+            tmpState[1] += 1
+        elif act == 3:
+            tmp = [tmpState[1],tmpState[0],"up"]
+            self.history.append(tmp)
+            tmpState[1] -= 1
+        elif act == 4:
+            tmp = [tmpState[1],tmpState[0],"stop"]
+            self.history.append(tmp)
+            tmpState[0] += 0
+            tmpState[1] += 0
 
+        #check limit (after update)
+        if tmpState[0] <= (self.width-1) and tmpState[0] >= 0 and tmpState[1] <= (self.height-1) and tmpState[1] >= 0:
+            self.isOverRange = False
+        else:
+            # print('out of range')
+            self.isOverRange = True
+            self.reward = -1
+            self.done = True
+            return self.currentState, self.reward, self.done, args
 
-void Command_AutoRun()
-{
-  for(int degX = 0; degX < 150; degX +=SERVO_STEP)
-  {
-#if DEBUG
-    Serial.print("Write degX = ");
-  Serial.println(degX);
-#endif
+        #update internal state
+        nextState = np.zeros(14)
+        nextState[0] = tmpState[0]
+        nextState[1] = tmpState[1]
 
-    actuatorX.attach(11,544,2600);
-    if(degX == 0)
-    {
-      actuatorX.write(50,60,true);
-    }
-    actuatorX.write(degX,60,true);
-    delay(STABILIZATION_TIME);
-    actuatorX.detach();
-    
-    for(int degY = 50; degY < 130; degY +=SERVO_STEP)
-    {
-#if DEBUG
-    Serial.print("Write degY = ");
-    Serial.println(degY);
-#endif
+        nextState[2:8] = np.array(self.field[int(tmpState[0]),int(tmpState[1])][0:6])
 
-      actuatorY.attach(10);//,544,2600);
+        #diff
+        nextState[8] = nextState[2] - tmpState[2]
+        nextState[9] = nextState[3] - tmpState[3]
+        nextState[10] = nextState[4] - tmpState[4]
+        nextState[11] = nextState[5] - tmpState[5]
+        nextState[12] = nextState[6] - tmpState[6]
+        nextState[13] = nextState[7] - tmpState[7]
 
-      actuatorY.write(degY,60,true);
-      delay(STABILIZATION_TIME);
-      actuatorY.detach();
-      String s = BLESerial_Read();
-      char* rCommand = s.c_str();
-      if(rCommand[0] == 'c')
-      {
-        currentState = STATE_IDLE;
-        Serial.println("Cancel");
-        return;
-      }
-      
-      String responseWord = GetADCValue();
-      String header = String(degX) + "," + String(degY) + ",";
-      
-      Serial.print("response : ");
-      Serial.println(header + responseWord);
-      
-      BLESerial_Write(header + responseWord);
-    }
-  }
-}
+        self.currentState = np.array(nextState)
 
-String GetADCValue()
-{
-  int adc = 0;
-  String responseWord;
-  String sTmp;
-  
-  for(int iCh = 0; iCh < ADC_CHANNEL; iCh++)
-  {   
-    for(int cnt = 0; cnt < ADC_AVERAGING_POINTS; cnt++)
-    {
-      adc = analogRead(adcArray[iCh]);
-    }
-    
-  //蟷ｳ蝮�縺吶ｋ縺ｨ譯∬誠縺｡縺吶ｋ縺溘ａADC遨咲ｮ怜�､繧偵◎縺ｮ縺ｾ縺ｾ蜃ｺ蜉帙☆繧九ｈ縺�縺ｫ螟画峩
-    sTmp = adc;//((adc/ADC_AVERAGING_POINTS) * ADC_VOLTS / ADC_RESOLUTION);
-#if DEBUG
-    Serial.print("Ch(ADC)[");
-    Serial.print(iCh);
-    Serial.print("] : value =");
-    Serial.println(sTmp);
-#endif
-    responseWord += sTmp;
-    if(iCh != ADC_CHANNEL-1)
-    {
-      responseWord += ",";
-    }
-  }
-  
-  return responseWord;
-}
+        self.reward, self.done, args.isOverThreashold = self.get_reward(act)
 
-
-/*--------------------*/
-/*      Utility       */
-/*--------------------*/
-float StringToFloat(String s)
-{
-  float result;
-  char *ErrPtr;
-  
-  if(s=="") return ERROR_FLOAT;
-  result=strtod(s.c_str(),&ErrPtr);
-  if(*ErrPtr=='\0') {
-    return result;
-  } else {
-    return ERROR_FLOAT;
-  }
-}
-
-#define SIZE_INDEX  4
-
-//vector縺檎┌縺�蝣ｴ蜷�
-bool split_no_vector(char* chr, int str_size, char del, String retVal[SIZE_INDEX]) {
-  String subStr;
-  int index = 0;
-
-  for (int i = 0; i < str_size; i++) {
-    //del縺ｯ1byte螟画鋤縺悟ｿ�隕√°繧ゅ��
-    //Serial.println(command[i]);
-    if (command[i] == del) {
-      
-      if (index >= SIZE_INDEX)
-      {
-        return false;
-      }
-
-      retVal[index++] = subStr;
-      //Serial.println(subStr);
-      subStr = "";
-    }
-    else {
-      subStr += command[i];
-    }
-  }
-
-  //譛�蠕後�ｮ隕∫ｴ�縺ｯ縺薙％縺ｧ縲�
-  if (index >= SIZE_INDEX)
-  {
-    return false;
-  }
-
-  retVal[index] = subStr;
-  return true;
-}
-/*  菴ｿ逕ｨ譁ｹ豕�
-    //vector譛ｪ菴ｿ逕ｨ譎�
-    std::string s_list[3];
-    bool isComplete = split_no_vector(chr, sizeof(chr), del, s_list);
-    if (isComplete == false)
-    {
-      std::cout << "out of range error" << std::endl;
-    }
-    else
-    {
-      for (int i = 0; i < 3; i++)
-      {
-        std::cout << s_list[i] << std::endl;
-      }
-    }
-*/
-
-
-/*------------------------*/
-/*  debug 竊� 螳滄°逕ｨ       */
-/*------------------------*/
-void Command_ManualRun()
-{
-  String s_list[SIZE_INDEX];
-  char splitter = ',';
-  String str = str_cmd;
-  char* cstr = new char[str.length() + 1]; // 繝｡繝｢繝ｪ遒ｺ菫�
-  cstr = &str[0];
-  
-  split_no_vector(cstr, str.length(), splitter, s_list);
-
-  if (s_list[1] == DIRECTION_X)
-  {
-    Serial.print("Write degX = ");
-    float fdeg = StringToFloat(s_list[2]);
-    Serial.println(fdeg);
-    actuatorX.write(fdeg, 30, true);
-  }
-  else if (s_list[1] == DIRECTION_Y)
-  {
-    Serial.print("Write degY = ");
-    float fdeg = StringToFloat(s_list[2]);
-    Serial.println(fdeg);
-    //req. conversion degToPulse
-    actuatorY.write(fdeg, 30, true);
-  }
-  else if (s_list[1] == DIRECTION_XY)
-  {//繝舌ャ繝輔ぃ縺ｫ�ｼ代▽縺ｾ縺ｧ縺励°蜈･繧後※縺�縺ｪ縺�縲�
-    float fdegX = StringToFloat(s_list[2]);
-    float fdegY = StringToFloat(s_list[3]);
-    Serial.print("Write degX = ");
-    Serial.print(fdegX);
-    Serial.print(", Write degY = ");
-    Serial.println(fdegY);
-  }
-  else
-  {
-    Serial.print("requenst Error:");
-    //Serial.println(s_list[0] + "," + s_list[1] + "," + s_list[2] + "," + s_list[3]);
-    BLESerial_Write("retry");
-  }
-
-  delay(STABILIZATION_TIME);
-
-  String responseWord = GetADCValue();
-
-  BLESerial_Write(responseWord);
-
-  currentState = STATE_IDLE;
-}
-
-void Command_Test()
-{
-  Serial.println("Write degX = 0");
-  Serial.println("Write degY = 0");
-  actuatorX.write(0,30,true);
-  actuatorY.write(0,30,true);
-  delay(2000);
-
-  Serial.println("Write degX = 180");
-  Serial.println("Write degY = 180");
-  actuatorX.write(180,30,true);
-  actuatorY.write(90,30,true);
-  delay(2000);
- 
-  currentState = STATE_IDLE;
-}
+        return self.currentState, self.reward, self.done, args
