@@ -10,7 +10,7 @@ import time
 import datetime
 import random
 import numpy as np
-
+import argparse
 
 # args[1] : run mode (0 = random mode, 1 = ai mode, 2 = debug mode)
 args = sys.argv
@@ -40,15 +40,14 @@ PORT_NUM = 1
 RECV_SIZE = 128 #1024
 # Connection part
 
-ras = RN42("ras", BLE_DEVICE_MAC_ADDRESS, PORT_NUM)
-ras.connectBluetooth(ras.bdAddr,ras.port)
-ras.sock.send("1,XY," + str(70) + "," + str(60))
+
 
 class Main():
     def __init__(self):
         self.tmp = 1
+        self.ras = RN42("ras", BLE_DEVICE_MAC_ADDRESS, PORT_NUM)
+        self.ras.connectBluetooth(self.ras.bdAddr,self.ras.port)
         
-    
     def start(self):
         
         
@@ -73,7 +72,7 @@ class Main():
         rawdata = ''
 
         while 1:
-            rawdata += ras.sock.recv(RECV_SIZE)
+            rawdata += self.ras.sock.recv(RECV_SIZE)
             print(rawdata, end='\n')
             if rawdata.find('\n') > 0:                           
                 break                       
@@ -90,7 +89,7 @@ class Main():
         return rawdata
 
     def set_degree_and_get_sensor(self, degX, degY, pinNum):
-        ras.sock.send("1,XY," + str(degX) + "," + str(degY))
+        self.ras.sock.send("1,XY," + str(degX) + "," + str(degY))
         time.sleep(WAIT_SEND)
 
         # get sensor data & retry
@@ -98,7 +97,7 @@ class Main():
             data = self.get_sensor_data(GPIO_PIN_PREDICT)
 
             if data == "retry":
-                ras.sock.send("1,XY," + str(degX) + "," + str(degY))
+                self.ras.sock.send("1,XY," + str(degX) + "," + str(degY))
                 time.sleep(WAIT_SEND)
             else:
                 return data
@@ -116,7 +115,7 @@ class Main():
 
             self.env.set_currentState(sensorData)
             NN_input = self.env.get_NNInput()
-            print("NN_Input(initial),=," + NN_input,end='\n')
+            print("NN_Input(initial),=," + str(NN_input),end='\n')
 
             #copy 4dims
             preprocessed_NN_input = utility.get_initial_state(NN_input)
@@ -142,18 +141,19 @@ class Main():
 
                 #set degree and get sensor data
                 sensorData = self.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
-                print("recv=," + sensorData, end='\n')
+                print("send," + str(currentState[0]) + "," + str(currentState[1]) + "recv=," + str(sensorData), end='\n')
 
                 #end while
                 NN_input = self.env.set_diffState(sensorData)
-                print("NN_Input,=," + NN_input,end='\n')
+                print("NN_Input,=," + str(NN_input),end='\n')
 
                 #copy 4dims
                 preprocessed_NN_input = self.env.preprocess(NN_input)
-                print("preprocessed_NN_input,=," + NN_input,end='\n')
+                print("preprocessed_NN_input,=," + str(NN_input),end='\n')
 
         except KeyboardInterrupt:
-            ras.disconnect(ras.sock)
+            self.ras.disconnect(self.ras.sock)
+
 
     def debugMode(self):
         while 1:
@@ -162,10 +162,12 @@ class Main():
 
                 #send fixed degree and get sensor data
                 sensorData = self.set_degree_and_get_sensor(80, 70, GPIO_PIN_PREDICT)
-                print("recv=," + sensorData, end='\n')
+                print("send," + str(80) + "," + str(70) + "recv=," + str(sensorData), end='\n')
+
+                time.sleep(2)
 
             except KeyboardInterrupt:
-                ras.disconnect(ras.sock)
+                self.ras.disconnect(self.ras.sock)
 
 #EOF
 
@@ -183,14 +185,23 @@ class Environment():
         self.currentDegY = 0
         self.XdegMin = 0
         self.XdegMax = 14
-        self.YdegMin = 6
-        self.YdegMax = 14
+        self.YdegMin = 0
+        self.YdegMax = 7
+        self.width = 150
+        self.height = 80
 
     def preprocess(self, observation):
-        return np.reshape(observation, (1,self.state_size))
+        #string to float
+        float_observation = [float(s) for s in observation]
+        tmp = float_observation[2:14]
+
+        return np.reshape(tmp, (1,self.state_size))
 
     def get_initial_state(self, observation):
-        state = [observation for _ in range(self.state_length)]
+        #string to float
+        float_observation = [float(s) for s in observation]
+
+        state = [float_observation for _ in range(self.state_length)]
 
         return np.stack(state, axis=0)
 
@@ -204,8 +215,8 @@ class Environment():
         return self.get_random_degree()
 
     def get_random_degree(self):
-        self.currentDegX = random.randint(self.XdegMin,self.XdegMax)
-        self.currentDegY = random.randint(self.YdegMin,self.YdegMax)
+        self.currentDegX = random.randint(self.XdegMin,self.XdegMax) * 10
+        self.currentDegY = random.randint(self.YdegMin,self.YdegMax) * 10
 
         self.currentState = []
         self.currentState.append(self.currentDegX)
@@ -222,23 +233,42 @@ class Environment():
         #but state is float
         tmpState = np.array(self.currentState)
 
+        #string to float
+        float_observation = [float(s) for s in observation]
+
         #normalize
-        tmpState[2:8] = (observation[0:6] / self.ad_max)
+        #tmpState[2:8] = (float_observation[0:6] / self.ad_max)
+        tmpState[2] = float_observation[0]/self.ad_max
+        tmpState[3] = float_observation[1]/self.ad_max
+        tmpState[3] = float_observation[2]/self.ad_max
+        tmpState[5] = float_observation[3]/self.ad_max
+        tmpState[6] = float_observation[4]/(self.ad_max * 4.0)
+        tmpState[7] = float_observation[5]/self.ad_max
 
         self.currentState = np.array(tmpState)
 
         return self.currentState
 
     #set state (including diff)
-    def set_diffState(self, nextObservation):
+    def set_diffState(self, observation):
         tmpState = np.array(self.currentState)
 
         nextState = np.zeros(14)
+        #set current degree
         nextState[0] = tmpState[0]
         nextState[1] = tmpState[1]
 
+        #string to float
+        float_observation = [float(s) for s in observation]
+
         #normalize
-        nextState[2:8] = (observation[0:6] / self.ad_max)
+        nextState[2] = float_observation[0]/self.ad_max
+        nextState[3] = float_observation[1]/self.ad_max
+        nextState[3] = float_observation[2]/self.ad_max
+        nextState[5] = float_observation[3]/self.ad_max
+        nextState[6] = float_observation[4]/(self.ad_max * 4.0)
+        nextState[7] = float_observation[5]/self.ad_max
+        #nextState[2:8] = (float_observation[0:6] / self.ad_max)
 
         #diff
         nextState[8] = nextState[2] - tmpState[2]
@@ -262,72 +292,62 @@ class Environment():
     
     def update_degree(self, actNum):
         tmpState = np.array(self.currentState)
-        self.selectedAction = act
+        self.selectedAction = actNum
 
-        parser = argparse.ArgumentParser()
-        parser.add_argument('--isOverThreashold', type=bool, default=False, help='false:not goal position / true:goal position')
-        args = parser.parse_args()
+        infoArgs = ''
+        #parser = argparse.ArgumentParser()
+        #parser.add_argument('--isOverThreashold', type=bool, default=False, help='false:not goal position / true:goal position')
+        #usage: tempModule.py [-h] [--isOverThreashold ISOVERTHREASHOLD]
+        #tempModule.py: error: unrecognized arguments: 0
+        #infoArgs = parser.parse_args()
 
         if self.isOverRange == True:
             # print('out of range old')
-            self.reward = self.reward_out_range
+            self.reward = -1
             self.done = True
-            return self.currentState, self.reward, self.done, args
+            return self.currentState, self.reward, self.done, infoArgs
         
         #tmpState[0] = Axis-X, [1] = Axis-Y
-        if act == 0:
-            tmp = [tmpState[1],tmpState[0],"right"]
-            self.history.append(tmp)    
-            tmpState[0] += 1
+        if actNum == 0:
+            #tmp = [tmpState[1],tmpState[0],"right"]
+            #self.history.append(tmp)    
+            tmpState[0] += 10
 
-        elif act == 1:
-            tmp = [tmpState[1],tmpState[0],"left"]
-            self.history.append(tmp)
-            tmpState[0] -= 1
-        elif act == 2:
-            tmp = [tmpState[1],tmpState[0],"down"]
-            self.history.append(tmp)
-            tmpState[1] += 1
-        elif act == 3:
-            tmp = [tmpState[1],tmpState[0],"up"]
-            self.history.append(tmp)
-            tmpState[1] -= 1
-        elif act == 4:
-            tmp = [tmpState[1],tmpState[0],"stop"]
-            self.history.append(tmp)
+        elif actNum == 1:
+            #tmp = [tmpState[1],tmpState[0],"left"]
+            #self.history.append(tmp)
+            tmpState[0] -= 10
+        elif actNum == 2:
+            #tmp = [tmpState[1],tmpState[0],"down"]
+            #self.history.append(tmp)
+            tmpState[1] += 10
+        elif actNum == 3:
+            #tmp = [tmpState[1],tmpState[0],"up"]
+            #self.history.append(tmp)
+            tmpState[1] -= 10
+        elif actNum == 4:
+            #tmp = [tmpState[1],tmpState[0],"stop"]
+            #self.history.append(tmp)
             tmpState[0] += 0
             tmpState[1] += 0
 
         #check limit (after update)
-        if tmpState[0] <= (self.width-1) and tmpState[0] >= 0 and tmpState[1] <= (self.height-1) and tmpState[1] >= 0:
+        if tmpState[0] <= (self.width-10) and tmpState[0] >= 0 and tmpState[1] <= (self.height-10) and tmpState[1] >= 0:
             self.isOverRange = False
         else:
             # print('out of range')
             self.isOverRange = True
             self.reward = -1
             self.done = True
-            return self.currentState, self.reward, self.done, args
+            return self.currentState, self.reward, self.done, infoArgs
 
-        #update internal state
-        nextState = np.zeros(14)
-        nextState[0] = tmpState[0]
-        nextState[1] = tmpState[1]
+        self.reward = 0
+        self.done = False
+        self.isOverRange = False
+        self.currentState = np.array(tmpState)
 
-        nextState[2:8] = np.array(self.field[int(tmpState[0]),int(tmpState[1])][0:6])
+        return self.currentState, self.reward, self.done, infoArgs
 
-        #diff
-        nextState[8] = nextState[2] - tmpState[2]
-        nextState[9] = nextState[3] - tmpState[3]
-        nextState[10] = nextState[4] - tmpState[4]
-        nextState[11] = nextState[5] - tmpState[5]
-        nextState[12] = nextState[6] - tmpState[6]
-        nextState[13] = nextState[7] - tmpState[7]
-
-        self.currentState = np.array(nextState)
-
-        self.reward, self.done, args.isOverThreashold = self.get_reward(act)
-
-        return self.currentState, self.reward, self.done, args
-
+#start mein
 mclass = Main()
 mclass.start()
