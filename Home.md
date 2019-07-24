@@ -8,7 +8,6 @@ import os
 import numpy as np
 import tensorflow as tf
 import keras
-from keras.optimizers import Adam
 from keras import backend as K
 from keras.models import Sequential
 from keras.models import Model
@@ -29,14 +28,6 @@ import argparse
 # args[1] : run mode (0 = random mode, 1 = ai mode, 2 = debug mode)
 args = sys.argv
 
-def huberloss(y_true, y_pred):
-    err = y_true - y_pred
-    cond = K.abs(err) < 1.0
-    L2 = 0.5 * K.square(err)
-    L1 = (K.abs(err) - 0.5)
-    loss = tf.where(cond, L2, L1)  # Keras does not cover where function in tensorflow :-(
-    return K.mean(loss)
-
 MODE_RAMDOM = "0"
 MODE_AI = "1"
 MODE_DEBUG = "2"
@@ -52,6 +43,7 @@ GPIO_POUT_LED_BLUE = 27
 GPIO_PIN_COLLECT = 28
 GPIO_PIN_PREDICT = 29
 #GPIO.setmode(GPIO.BCM)
+#from alexa to IO (using node-RED)
 #GPIO.setup(GPIO_PIN_COLLECT,GPIO.IN)
 #GPIO.setup(GPIO_POUT_LED_RED,GPIO.OUT)
 #GPIO.setup(GPIO_POUT_LED_BLUE,GPIO.OUT)
@@ -69,26 +61,38 @@ class Main():
         
     def start(self):
 
-        print("Initialize complete!",end='\n')
+        print("Initialize complete!",end='\n',flush=True)
 
         if args[1] == MODE_RAMDOM:
-            print("Selected random mode", end='\n')
+            print("Selected random mode", end='\n',flush=True)
             self.randomMode()
         elif args[1] == MODE_AI:
-            print("Selected ai mode", end='\n')
+            print("Selected ai mode", end='\n',flush=True)
             self.ai_sano_Mode()
+            #self.ai_sano_Mode_print()
         elif args[1] == MODE_DEBUG:
-            print("Selected debug mode", end='\n')
+            print("Selected debug mode", end='\n',flush=True)
             self.debugMode()
         else:
-            print("Invalid args", end='\n')
+            print("Invalid args", end='\n',flush=True)
+
+    def huberloss(y_true, y_pred):
+        err = y_true - y_pred
+        cond = K.abs(err) < 1.0
+        L2 = 0.5 * K.square(err)
+        L1 = (K.abs(err) - 0.5)
+        loss = tf.where(cond, L2, L1)  # Keras does not cover where function in tensorflow :-(
+        return K.mean(loss)
+
 
     def get_sensor_data(self, pinNum):
-        #rawdata = ''
+        rawdata = ''
 
         while 1:
-            rawdata += self.ras.sock.recv(RECV_SIZE)
-            print(rawdata, end='\n')
+            #error (recv is bytes data)
+            word = self.ras.sock.recv(RECV_SIZE)
+            rawdata += word.decode('utf-8')
+            #print(rawdata, end='\n',flush=True)
             if rawdata.find('\n') > 0:                           
                 break                       
             
@@ -98,7 +102,8 @@ class Main():
 
     def set_degree_and_get_sensor(self, degX, degY, pinNum):
         retryCount = 0
-        self.ras.sock.send("1,XY," + str(degX) + "," + str(degY))
+        command = "1,XY," + str(degX) + "," + str(degY)
+        self.ras.sock.send(command)
         time.sleep(WAIT_SEND)
 
         # get sensor data & retry
@@ -108,10 +113,92 @@ class Main():
             if data == "retry":
                 retryCount += 1
                 print("retry part:" + str(retryCount), end='\n')
-                self.ras.sock.send("1,XY," + str(degX) + "," + str(degY))
+                self.ras.sock.send(command)
                 time.sleep(WAIT_SEND)
             else:
                 return data
+
+    def get_max_sensor(self, pinNum):
+        retryCount = 0
+        #A : max searcher
+        command = "1,A,0,0"
+        self.ras.sock.send(command)
+        time.sleep(WAIT_SEND)
+
+        # get sensor data & retry
+        while 1:
+            data = self.get_sensor_data(GPIO_PIN_PREDICT)
+
+            if data == "retry":
+                retryCount += 1
+                print("retry part:" + str(retryCount), end='\n')
+                self.ras.sock.send(command)
+                time.sleep(WAIT_SEND)
+            else:
+                return data
+
+    def ai_sano_Mode(self):
+        MAX_EPISODES = 5
+        MAX_STEPS = 200
+
+        try:
+            #--------load model--------
+            print("load model.",end='',flush=True)
+            DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__))
+            #MODEL_FILE_NAME = DIRECTORY_NAME + '/model.h5'
+            MODEL_FILE_NAME = DIRECTORY_NAME + '/qiita08_r2d2_image_lstm.h5_model.h5'
+            self.model = load_model(MODEL_FILE_NAME)
+            #self.model = load_model(MODEL_FILE_NAME, custom_objects={'huberloss': huberloss})
+            self.model.summary()
+
+            #--------version check--------
+            print(keras.__version__,flush=True) 
+            print(tf.__version__,flush=True)
+
+            self.env = Environment()
+
+            #--------predict start--------
+            for i in range(MAX_EPISODES):
+                selectedAction = 0
+                reward = 0
+                episode = i+1
+                
+                #---------Reset flags and Get initial position-------------
+                currentState = self.env.initialize()
+                print('Start Episode %d : x %d : y %d' % (episode, currentState[0], currentState[1]),end='\n',flush=True)
+
+                sensorData = self.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
+
+                self.env.set_currentState(sensorData)
+                NN_input = self.env.reshaped_sano_NNinput()
+                s = 0
+                for s in range(MAX_STEPS):
+                    sensorData = ''
+
+                    #-----------predict------------
+                    NN_output = self.model.predict(NN_input)[0]
+                    selectedAction = np.argmax(NN_output)
+
+                    #----------limit check------------
+                    currentState, reward, done, _ = self.env.update_deg_and_check(selectedAction)
+
+                    if done:
+                        break
+
+                    print('     Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, s , currentState[0], currentState[1], selectedAction, reward),end='\n',flush=True)
+
+                    #-------------step---------------
+                    sensorData = self.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
+
+                    #------------create next NN_input--------------
+                    currentState = self.env.set_diffState(sensorData)
+                    NN_input = self.env.reshaped_sano_NNinput()
+
+                print('End Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, s , currentState[0], currentState[1], selectedAction, reward),end='\n',flush=True)
+
+        except KeyboardInterrupt:
+            self.ras.disconnect(self.ras.sock)
+
 
     def randomMode(self):
         try:
@@ -183,30 +270,24 @@ class Main():
 
 
 
-    def huberloss(y_true, y_pred):
-        err = y_true - y_pred
-        cond = K.abs(err) < 1.0
-        L2 = 0.5 * K.square(err)
-        L1 = (K.abs(err) - 0.5)
-        loss = tf.where(cond, L2, L1)  # Keras does not cover where function in tensorflow :-(
-        return K.mean(loss)
-
-    def ai_sano_Mode(self):
+    def ai_sano_Mode_print(self):
         MAX_EPISODES = 5
         MAX_STEPS = 200
 
         try:
             #--------load model--------
-            print("load model.",end='')
-            DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) #+ '\\'
-            MODEL_FILE_NAME = DIRECTORY_NAME + '/model.h5'  #'qiita08_r2d2_image_lstm.h5_model.h5'
-            #self.model = load_model(MODEL_FILE_NAME)
-            self.model = load_model(MODEL_FILE_NAME, custom_objects={'huberloss': huberloss})
+            print("load model.",end='',flush=True)
+            DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__))
+            #MODEL_FILE_NAME = DIRECTORY_NAME + '/model.h5'
+            MODEL_FILE_NAME = DIRECTORY_NAME + '/qiita08_r2d2_image_lstm.h5_model.h5'
+            self.model = load_model(MODEL_FILE_NAME)
+            #self.model = load_model(MODEL_FILE_NAME, custom_objects={'huberloss': huberloss})
+            print("load complete.",end='',flush=True)
             self.model.summary()
 
             #--------version check--------
-            print(keras.__version__) 
-            print(tf.__version__)
+            print(keras.__version__,flush=True) 
+            print(tf.__version__,flush=True)
 
             self.env = Environment()
 
@@ -218,125 +299,53 @@ class Main():
                 
                 #---------Reset flags and Get initial position-------------
                 currentState = self.env.initialize()
-                print('Start Episode %d : x %d : y %d' % (episode, currentState[0], currentState[1]),end='\n')
+                print('Start Episode %d : x %d : y %d' % (episode, currentState[0], currentState[1]),end='\n',flush=True)
+                print("currentState," + str(currentState) ,end='',flush=True)
 
                 sensorData = self.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
+                print("recv SensorData," + str(sensorData) ,end='',flush=True)
 
                 self.env.set_currentState(sensorData)
                 NN_input = self.env.reshaped_sano_NNinput()
+                print("reshape NN_input," + str(NN_input) ,end='',flush=True)
                 s = 0
                 for s in range(MAX_STEPS):
                     sensorData = ''
 
                     #-----------predict------------
+                    print("predict start,",end='',flush=True)
                     NN_output = self.model.predict(NN_input)[0]
+                    print("predict values," + str(NN_output),end='',flush=True)
+
                     selectedAction = np.argmax(NN_output)
+                    print("selected action," + str(selectedAction),end='',flush=True)
 
                     #----------limit check------------
                     currentState, reward, done, _ = self.env.update_deg_and_check(selectedAction)
+                    print("limit check complete,",end='',flush=True)
 
                     if done:
                         break
 
-                    print('     Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, s , currentState[0], currentState[1], selectedAction, reward),end='\n')
+                    print('     Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, s , currentState[0], currentState[1], selectedAction, reward),end='\n',flush=True)
 
                     #-------------step---------------
                     sensorData = self.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
+                    print("recv SensorData," + str(sensorData) ,end='',flush=True)
 
                     #------------create next NN_input--------------
                     currentState = self.env.set_diffState(sensorData)
-                    NN_input = self.env.reshaped_sano_NNinput()
+                    print("currentState," + str(currentState) ,end='',flush=True)
 
-                print('End Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, s , currentState[0], currentState[1], selectedAction, reward),end='\n')
+                    NN_input = self.env.reshaped_sano_NNinput()
+                    print("reshape NN_input," + str(NN_input) ,end='',flush=True)
+
+                print('End Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, s , currentState[0], currentState[1], selectedAction, reward),end='\n',flush=True)
 
         except KeyboardInterrupt:
             self.ras.disconnect(self.ras.sock)
 
 
-
-    def ai_sano_Mode_temp(self):
-        MAX_EPISODES = 5
-        MAX_STEPS = 200
-
-        try:
-            #--------load model--------
-            print("load model.",end='')
-            DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__)) + '\\'
-            MODEL_FILE_NAME = DIRECTORY_NAME + 'qiita08_r2d2_image_lstm.h5_model.h5'
-            print(".",end='')
-            self.model = load_model(MODEL_FILE_NAME)
-            print(".",end='')
-            self.model.summary()
-            print("complete",end='\n')
-
-            #--------version check--------
-            print(keras.__version__) 
-            print(tf.__version__)
-
-            self.env = Environment()
-
-            #--------predict start--------
-            for i in range(MAX_EPISODES):
-                selectedAction = 0
-                reward = 0
-                episode = i+1
-                
-                #print("Start episode," + str(episode),end='\n')
-                
-                # Reset flags and Get initial position
-                currentState = self.env.initialize()
-                print('Start Episode %d : x %d : y %d' % (episode, x, y),end='\n')
-
-                #print("Init env",end='\n')
-
-                # currentState[0:14] / state[2:14]
-                # state = self.env.reshaped_sano_NNinput()
-                #print("update Deg (initial),X=," + str(currentState[0]) + ",Y=," + str(currentState[1]),end='\n')
-
-                sensorData = self.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
-                #print("recv=," + str(sensorData), end='\n')
-
-                self.env.set_currentState(sensorData)
-                NN_input = self.env.reshaped_sano_NNinput()
-                #NN_input = self.env.get_NNInput()
-                #print("NN_Input(initial),=," + str(NN_input),end='\n')
-
-
-                for i in range(MAX_STEPS):
-                    sensorData = ''
-
-                    #-----------predict------------
-                    NN_output = self.model.predict(NN_input)[0]
-
-                    #print(str(NN_output),end='\n')
-                    selectedAction = np.argmax(NN_output)
-
-                    #print("selectedAction,actNum=," + str(selectedAction),end='\n')
-
-                    currentState, reward, done, _ = self.env.update_deg_and_check(selectedAction)
-                    #print("updateDeg,X=," + str(currentState[0]) + ",Y=," + str(currentState[1]),end='\n')
-
-                    print('     Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, step , currentState[0], currentState[1], selectedAction, reward),end='\n')
-
-                    if done:
-                        #if reward < 0:
-                            #print("out of range / not over Theashold",end='\n')
-                        #else:
-                            #print("Complete",end='\n')
-                        break
-
-                    #-------------step---------------
-                    sensorData = self.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
-                    #print("send," + str(currentState[0]) + "," + str(currentState[1]) + "recv=," + str(sensorData), end='\n')
-
-                    currentState = self.env.set_diffState(sensorData)
-                    NN_input = self.env.reshaped_sano_NNinput()
-                    #print("NN_Input,=," + str(NN_input),end='\n')
-
-                print('End Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, step , currentState[0], currentState[1], selectedAction, reward),end='\n')
-
-        except KeyboardInterrupt:
-            self.ras.disconnect(self.ras.sock)
 #EOF
 
 class Environment():
@@ -518,50 +527,9 @@ class Environment():
             
         return self.currentState, self.reward, self.done, infoArgs
 
-#start mein
-print(keras.__version__) 
-print(tf.__version__)
-
 mclass = Main()
 mclass.start()
 
-
-#installing matplotlib https://hack-le.com/rpipython3-stretch/
-#command:sudo apt install python3-matplotlib python3-numpy 
-# uninstall mock
-
-
-pi@raspberrypi:~/blue_program/Himawari $ sudo pip3 uninstall tensorflow
-Uninstalling tensorflow-1.4.1:
-  Would remove:
-    /usr/local/bin/saved_model_cli
-    /usr/local/bin/tensorboard
-    /usr/local/lib/python3.5/dist-packages/external/*
-    /usr/local/lib/python3.5/dist-packages/tensorflow-1.4.1.dist-info/*
-    /usr/local/lib/python3.5/dist-packages/tensorflow/*
-Proceed (y/n)? y
-  Successfully uninstalled tensorflow-1.4.1
-
-Traceback (most recent call last):
-  File "0723_raspi_utf8.py", line 534, in <module>
-    mclass.start()
-  File "0723_raspi_utf8.py", line 87, in start
-    self.ai_sano_Mode()
-  File "0723_raspi_utf8.py", line 231, in ai_sano_Mode
-    sensorData = self.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
-  File "0723_raspi_utf8.py", line 114, in set_degree_and_get_sensor
-    data = self.get_sensor_data(GPIO_PIN_PREDICT)
-  File "0723_raspi_utf8.py", line 98, in get_sensor_data
-    rawdata += self.ras.sock.recv(RECV_SIZE)
-TypeError: Can't convert 'bytes' object to str implicitly
-
-
-sudo apt install libatlas-base-dev
-sudo python3 -m pip install pybluez
-
-sudo python3 -m pip install h5py
-sudo apt-get install libhdf5-serial-dev
-
-
-keras->2.2.4
-tensorflow->1.14.0
+#ram size over error ???
+#sudo apt-get remove python-librabbitmq
+#sudo pip install librabbitmq
