@@ -2,72 +2,253 @@
 # -*- coding: utf-8 -*-
 from __future__ import print_function
 
-from connector_0725 import BLEConnector
-from envi_0725 import Environment
-from IOControl_0725 import IOControl
-
+from Simulator.envi_v4 import bias
+from Simulator.loadData import load
+from Utils_DQN import Actor, Memory, QNetwork
 import os
 import numpy as np
+#import argparse
+
+
+def convertNgAction(action, x, y):
+    '''
+    # for envi_v3
+       X
+       0 1 2 3 4 5 6 7 8 9 10 11 12 13 14
+    Y 0  
+      1
+      2
+      3
+      4
+      5
+      6
+      7
+
+    '''
+    if x == 0 and action == 1:
+        return 0, True
+    elif x == 14 and action == 0:
+        return 1, True
+    elif y == 0 and action == 3:
+        return 2, True
+    elif y == 7 and action == 2:
+        return 3, True
+
+    return action, False
+
+MAX_EPISODES = 200
+MAX_STEPS = 200
+MEMORY_SIZE = 500
+STATE_SIZE = 12
+
+ACTION_SIZE = 5
+HIDDEN_SIZE = 10
+LEARNING_RATE = 0.01
+BATCH_SIZE = 32
+NICE_BATCH_SIZE = 32
+
+GAMMA = 0.9
+
+DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__))
+MODEL_FILE_NAME = DIRECTORY_NAME + '/model.h5'
+LOG_FILE_NAME = DIRECTORY_NAME + '/log.txt'
+
+isLearned = False
+isDebugExe = False
+pointX = 0
+pointY = 0
+oldPointX = 0
+oldPointY = 0
+loss = 0.00
+isOverThreashold = False
+
+print('Start Argparse')
+#parser = argparse.ArgumentParser()
+#parser.add_argument('--isOverThreashold', type=bool, default=False, help='false:not goal position / true:goal position')
+#info = parser.parse_args()
+#info.isOverThreashold = False
+
+print('Complete Argparse')
+
+mainQN = QNetwork(
+    state_size = STATE_SIZE, 
+    action_size = ACTION_SIZE, 
+    hidden_size = HIDDEN_SIZE, 
+    learning_rate = LEARNING_RATE)
+
+targetQN = QNetwork(
+    state_size = STATE_SIZE, 
+    action_size = ACTION_SIZE, 
+    hidden_size = HIDDEN_SIZE,
+    learning_rate = LEARNING_RATE)
+
+memory = Memory(max_size=MEMORY_SIZE)
+niceMemory = Memory(max_size=MEMORY_SIZE)
+actor = Actor()
+
+ld = load(5)
+tData, vData = ld.getAllData()
+bi = bias()
+env = bi.make(tData, vData, 'sim')
+
+print('Start Main')
+
+for episode in range(MAX_EPISODES): 
+    if(isLearned):
+        #stop
+        break
+
+    targetQN = mainQN   
+
+    tempState = env.reset(isChangeMap=False)
+    state = np.reshape(tempState[2:], [1, STATE_SIZE])
+    pointX = tempState[0]
+    pointY = tempState[1]
+    episode_reward = 0
+    info.isOverThreashold = False
+
+    for t in range(MAX_STEPS + 1):
+        if isDebugExe == False:
+            action = actor.get_action2(state, t, ACTION_SIZE,mainQN, pointX, pointY, info.isOverThreashold)
+        else:
+            action = actor.get_action(state, mainQN)
+
+        tempState, reward, done, info = env.step(action)
+        next_state = np.reshape(tempState[2:], [1, STATE_SIZE])
+        oldPointX = pointX
+        oldPointY = pointY
+        pointX = tempState[0]
+        pointY = tempState[1]
+
+        # reward setting
+        if done:
+            next_state = np.zeros(state.shape)
+        else:
+            reward = 0
+
+        if reward == 1:
+            niceMemory.add((state, action, reward, next_state))
+        else:
+            memory.add((state, action, reward, next_state))
+
+        state = next_state
+
+        if done:
+            if(memory.len() > BATCH_SIZE and niceMemory.len() > NICE_BATCH_SIZE):
+                history = mainQN.replay2(memory, niceMemory, BATCH_SIZE, NICE_BATCH_SIZE, GAMMA,STATE_SIZE, ACTION_SIZE, targetQN)
+                loss = history.history['loss'][19]
+                targetQN = mainQN
+            break
+    
+    with open(LOG_FILE_NAME, 'a') as f:
+        if done:
+            print('End Episode %d : %d Steps: loss %f reward: %d' % (episode, t, loss, reward))
+            text = 'Episode:'+ str(episode) +':Steps:' + str(t) + ':loss:'+ str(loss) +':reward:' + str(reward) + '\n'
+            f.write(text)
+        else:
+            print('Could not End Episode %d : %d Steps' % (episode, t))
+            text = 'Episode '+ str(episode) +':Steps:' + str(t) + ':loss:\n'
+            f.write(text)
+
+mainQN.saveModel(MODEL_FILE_NAME)
+print('End Main')
+
+
+#EOF Main
+
+
+import numpy as np
 import tensorflow as tf
-import keras
-from keras import backend as K
-from keras.models import Sequential
-from keras.models import Model
-from keras.layers import *
+from collections import deque
+from keras.models import Sequential, model_from_json
+from keras.layers import Dense
 from keras.optimizers import Adam
+from keras import backend as K
 from tensorflow.python.keras.models import load_model
 
-from time import sleep
-import sys
-import time
-import datetime
-import random
+class Actor:
 
-import argparse
+    def get_action2(self, state, episode, action_num, targetQN, x, y, isGole, goleThreshold = 0.7):
+        if isGole == True:
+            if np.random.uniform(0, 1) < goleThreshold:
+                action = 4
+                return action
 
-# args[1] : run mode (0 = random mode, 1 = ai mode, 2 = debug mode)
-args = sys.argv
+        epsilon = 0.001 + 0.9 / (1.0+episode)
 
-ARGS_MODE_RAMDOM = "0"
-ARGS_MODE_AI = "1"
-ARGS_MODE_DEBUG = "2"
+        if epsilon <= np.random.uniform(0, 1):
+            retTargetQs = targetQN.model.predict(state)[0]
+            action = np.argmax(retTargetQs)
 
-class Main():
-    MAX_EPISODES = 5
-    MAX_STEPS = 200
-
-    def __init__(self, isUseBLE = True, isIOControl = True):
-        #-------------BLE device connection part-------------
-        self.isUseBLE = isUseBLE
-        self.isIOControl = isIOControl
-
-        if self.isUseBLE:
-            self.connector = BLEConnector(True)
-
-        if self.isIOControl:
-            self.IOControl = IOControl()
-
-        #-------------envirionment initalize part-------------
-        self.env = Environment()
-
-    def start(self):
-        print("Initialize complete!",end='\n',flush=True)
-
-        if args[1] == ARGS_MODE_RAMDOM:
-            print("Selected random mode", end='\n',flush=True)
-            self.randomMode()
-        elif args[1] == ARGS_MODE_AI:
-            print("Selected ai mode", end='\n',flush=True)
-            self.ai_sano_Mode()
-            #self.ai_sano_Mode_print()
-        elif args[1] == ARGS_MODE_DEBUG:
-            print("Selected debug mode", end='\n',flush=True)
-            self.debugMode()
         else:
-            print("Invalid args", end='\n',flush=True)
+            if x==0 and y == 0:
+                action = np.random.choice([0, 2, 4])
+            elif x == 0 and y == 7:
+                action = np.random.choice([0, 3, 4])
+            elif x == 14 and y == 0:
+                action = np.random.choice([1, 2, 4])
+            elif x == 14 and y == 7:
+                action = np.random.choice([1, 3, 4])
+            elif x == 0:
+                action = np.random.choice([0, 2, 3, 4])
+            elif x == 14:
+                action = np.random.choice([1, 2, 3, 4])
+            elif y == 0:
+                action = np.random.choice([0, 1, 2, 4])
+            elif y == 7:
+                action = np.random.choice([0, 1, 3, 4])
+            else:
+                action = np.random.randint(action_num)
 
-    # for debug
-    def huberloss(y_true, y_pred):
+        return action
+
+
+    def get_action(self, state, targetQN):
+        retTargetQs = targetQN.model.predict(state)[0]
+        action = np.argmax(retTargetQs)
+        return action
+
+
+class Memory:
+    def __init__(self, max_size=1000):
+        self.buffer = deque(maxlen=max_size)
+
+    def add(self, experience):
+        self.buffer.append(experience)
+
+    def sample(self, batch_size):
+        idx = np.random.choice(np.arange(len(self.buffer)), size=batch_size, replace=False)
+        return [self.buffer[ii] for ii in idx]
+
+    def len(self):
+        return len(self.buffer)
+
+    def clear(self):
+        self.buffer.clear()
+
+    def popleft(self):
+        return self.buffer.popleft()
+
+
+class QNetwork:
+    def saveModel(self,fileName):
+        self.model.save(fileName)
+    
+    def loadModel(self,fileName):
+        del self.model
+        self.model = load_model(fileName)
+
+    def __init__(self, learning_rate=0.01, state_size=4, action_size=2, hidden_size=10):
+        self.model = Sequential()
+        self.model.add(Dense(hidden_size, activation='relu', input_dim=state_size))
+        self.model.add(Dense(hidden_size, activation='relu'))
+        self.model.add(Dense(hidden_size, activation='relu'))
+        self.model.add(Dense(action_size, activation='linear'))
+        self.optimizer = Adam(lr=learning_rate)
+        #self.model.compile(loss=self.huberloss, optimizer= Adam(lr=learning_rate))
+        self.model.compile(loss='mean_squared_error', optimizer= Adam(lr=learning_rate))
+
+    def huberloss(self, y_true, y_pred):
         err = y_true - y_pred
         cond = K.abs(err) < 1.0
         L2 = 0.5 * K.square(err)
@@ -75,480 +256,456 @@ class Main():
         loss = tf.where(cond, L2, L1)  # Keras does not cover where function in tensorflow :-(
         return K.mean(loss)
 
-    def ai_sano_Mode(self):
-        try:
-            #--------load model--------
-            print("load model.",end='',flush=True)
-            DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__))
+    def replay(self, memory, batch_size, gamma, state_size, action_size, targetQN):
+        inputs = np.zeros((batch_size, state_size))
+        targets = np.zeros((batch_size, action_size))
+        mini_batch = memory.sample(batch_size)
 
-            #new model
-            MODEL_FILE_NAME = DIRECTORY_NAME + '/qiita08_r2d2_image_lstm.h5_model.h5'
-            self.model = load_model(MODEL_FILE_NAME)
+        for i, (state_b, action_b, reward_b, next_state_b) in enumerate(mini_batch):
+            inputs[i:i + 1] = state_b
+            target = reward_b
 
-            #old model
-            #MODEL_FILE_NAME = DIRECTORY_NAME + '/model.h5'
-            #self.model = load_model(MODEL_FILE_NAME, custom_objects={'huberloss': huberloss})
-
-            self.model.summary()
-
-            #--------version check--------
-            print(keras.__version__,flush=True) 
-            print(tf.__version__,flush=True)
-
-            #--------predict(episode) start--------
-            for i in range(MAX_EPISODES):
-                selectedAction = 0
-                reward = 0
-                episode = i+1
+            if not (next_state_b == np.zeros(state_b.shape)).all(axis=1):
+                retmainQs = self.model.predict(next_state_b)[0]
+                next_action = np.argmax(retmainQs)
+                target = round(reward_b + gamma * targetQN.model.predict(next_state_b)[0][next_action], 3)
                 
-                #---------Reset flags and Get initial position-------------
-                currentState = self.env.initialize()
-                print('Start Episode %d : x %d : y %d' % (episode, currentState[0], currentState[1]),end='\n',flush=True)
-
-                if self.isUseBLE:
-                    sensorData = self.connector.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
-                else:
-                    sensorData = ['0','0','0','0','0','0']
-
-                self.env.set_currentState(sensorData)
-                NN_input = self.env.reshaped_sano_NNinput()
-                s = 0
-                #--------steps--------
-                for s in range(MAX_STEPS):
-                    sensorData = ''
-
-                    #-----------predict------------
-                    NN_output = self.model.predict(NN_input)[0]
-                    selectedAction = np.argmax(NN_output)
-
-                    #----------limit check------------
-                    currentState, reward, done, _ = self.env.update_deg_and_check(selectedAction)
-
-                    if done:
-                        #---------max search----------
-                        if selectedAction == 4:
-                            # 
-                            # self.connector.get_max_sensor(GPIO_PIN_PREDICT)
-
-                        break
-
-                    print('     Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, s , currentState[0], currentState[1], selectedAction, reward),end='\n',flush=True)
-
-                    #-------------step---------------
-                    if self.isUseBLE:
-                        sensorData = self.connector.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
-                    else:
-                        sensorData = ['0','0','0','0','0','0']
-
-                    #------------create next NN_input--------------
-                    currentState = self.env.set_diffState(sensorData)
-                    NN_input = self.env.reshaped_sano_NNinput()
-
-                print('End Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, s , currentState[0], currentState[1], selectedAction, reward),end='\n',flush=True)
-
-        except KeyboardInterrupt:
-            if self.isUseBLE:
-                self.connector.dispose()
-
-            if self.isIOControl:
-                self.IOControl.dispose()
+            targets[i] = self.model.predict(state_b)
+            targets[i][action_b] = target
+        history = self.model.fit(inputs, targets, epochs=20, verbose=0)
+        
+        return history
 
 
-    def randomMode(self):
-        try:
-            currentState = self.env.initialize()
-            print("Create env",end='\n')
-            print("update Deg (initial),X=," + str(currentState[0]) + ",Y=," + str(currentState[1]),end='\n')
+    def replay2(self, memory, nice_memory, batch_size, nice_batch_size, gamma, state_size, action_size, targetQN):
+        inputs = np.zeros((batch_size+nice_batch_size, state_size))
+        targets = np.zeros((batch_size+nice_batch_size, action_size))
+        mini_batch = memory.sample(batch_size)
+        nice_mini_batch = nice_memory.sample(nice_batch_size)
+        num = 0
 
-            if self.isUseBLE:
-                sensorData = self.connector.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
-            else:
-                sensorData = ['0','0','0','0','0','0']
-                        
-            print("recv=," + str(sensorData), end='\n')
+        for i, (state_b, action_b, reward_b, next_state_b) in enumerate(mini_batch):
+            inputs[i:i + 1] = state_b
+            target = reward_b
 
-            self.env.set_currentState(sensorData)
-            NN_input = self.env.get_NNInput()
-            print("NN_Input(initial),=," + str(NN_input),end='\n')
-
-            #copy 4dims
-            preprocessed_NN_input = utility.get_initial_state(NN_input)
-
-            while 1:
-                sensorData = ''
-
-                selectedAction = random.randint(0,4)
-                print("selectedAction,actNum=," + str(selectedAction),end='\n')
-
-                currentState, reward, done, _ = self.env.update_deg_and_check(selectedAction)
-                print("updateDeg,X=," + str(currentState[0]) + ",Y=," + str(currentState[1]),end='\n')
-
-                if done:
-                    if reward < 0:
-                        print("out of range / not over Theashold",end='\n')
-                    else:
-                        print("Complete",end='\n')
-                    break
-
-                #set degree and get sensor data
-                if self.isUseBLE:
-                    sensorData = self.connector.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
-                else:
-                    sensorData = ['0','0','0','0','0','0']
-                print("send," + str(currentState[0]) + "," + str(currentState[1]) + "recv=," + str(sensorData), end='\n')
-
-                #end while
-                NN_input = self.env.set_diffState(sensorData)
-                print("NN_Input,=," + str(NN_input),end='\n')
-
-                #reshape state(,4,12)
-                preprocessed_NN_input = self.env.preprocess(NN_input)
-                print("preprocessed_NN_input,=," + str(NN_input),end='\n')
-
-        except KeyboardInterrupt:
-            if self.isUseBLE:
-                self.connector.dispose()
-
-            if self.isIOControl:
-                self.IOControl.dispose()
-
-
-    def debugMode(self):
-        while 1:
-            try:
-                sensorData = ''
-
-                #send fixed degree and get sensor data
-                if self.isUseBLE:
-                    sensorData = self.connector.set_degree_and_get_sensor(80, 70, GPIO_PIN_PREDICT)                              
-                else:
-                    sensorData = ['0','0','0','0','0','0']
-
-                print("send," + str(80) + "," + str(70) + "recv=," + str(sensorData), end='\n')
-
-                time.sleep(2)
-
-            except KeyboardInterrupt:
-                if self.isUseBLE:
-                    self.connector.dispose()
-
-                if self.isIOControl:
-                    self.IOControl.dispose()
-
-
-    def ai_sano_Mode_print(self):
-
-        try:
-            #--------load model--------
-            print("load model.",end='',flush=True)
-            DIRECTORY_NAME = os.path.dirname(os.path.abspath(__file__))
-
-            MODEL_FILE_NAME = DIRECTORY_NAME + '/qiita08_r2d2_image_lstm.h5_model.h5'
-            self.model = load_model(MODEL_FILE_NAME)
-
-            #MODEL_FILE_NAME = DIRECTORY_NAME + '/model.h5'
-            #self.model = load_model(MODEL_FILE_NAME, custom_objects={'huberloss': huberloss})
-
-            print("load complete.",end='',flush=True)
-            self.model.summary()
-
-            #--------version check--------
-            print(keras.__version__,flush=True) 
-            print(tf.__version__,flush=True)
-
-            self.env = Environment()
-
-            #--------predict start--------
-            for i in range(MAX_EPISODES):
-                selectedAction = 0
-                reward = 0
-                episode = i+1
+            if not (next_state_b == np.zeros(state_b.shape)).all(axis=1):
+                retmainQs = self.model.predict(next_state_b)[0]
+                next_action = np.argmax(retmainQs)
+                target = round(reward_b + gamma * targetQN.model.predict(next_state_b)[0][next_action], 3)
                 
-                #---------Reset flags and Get initial position-------------
-                currentState = self.env.initialize()
-                print('Start Episode %d : x %d : y %d' % (episode, currentState[0], currentState[1]),end='\n',flush=True)
-                print("currentState," + str(currentState) ,end='',flush=True)
+            targets[i] = self.model.predict(state_b) 
+            targets[i][action_b] = target 
+            num += 1
 
-                if self.isUseBLE:
-                    sensorData = self.connector.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
-                else:
-                    sensorData = ['0','0','0','0','0','0']                         
-                print("recv SensorData," + str(sensorData) ,end='',flush=True)
+        for i, (state_b, action_b, reward_b, next_state_b) in enumerate(nice_mini_batch):
+            j = i + num
+            inputs[j:j + 1] = state_b
+            target = reward_b
 
-                self.env.set_currentState(sensorData)
-                NN_input = self.env.reshaped_sano_NNinput()
-                print("reshape NN_input," + str(NN_input) ,end='',flush=True)
-                s = 0
-                for s in range(MAX_STEPS):
-                    sensorData = ''
+            if not (next_state_b == np.zeros(state_b.shape)).all(axis=1):
+                retmainQs = self.model.predict(next_state_b)[0]
+                next_action = np.argmax(retmainQs) 
+                target = round(reward_b + gamma * targetQN.model.predict(next_state_b)[0][next_action], 3)
+                
+            targets[j] = self.model.predict(state_b) 
+            targets[j][action_b] = target
 
-                    #-----------predict------------
-                    print("predict start,",end='',flush=True)
-                    NN_output = self.model.predict(NN_input)[0]
-                    print("predict values," + str(NN_output),end='',flush=True)
-
-                    selectedAction = np.argmax(NN_output)
-                    print("selected action," + str(selectedAction),end='',flush=True)
-
-                    #----------limit check------------
-                    currentState, reward, done, _ = self.env.update_deg_and_check(selectedAction)
-                    print("limit check complete,",end='',flush=True)
-
-                    if done:
-                        break
-
-                    print('     Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, s , currentState[0], currentState[1], selectedAction, reward),end='\n',flush=True)
-
-                    #-------------step---------------
-                    if self.isUseBLE:
-                        sensorData = self.connector.set_degree_and_get_sensor(currentState[0], currentState[1], GPIO_PIN_PREDICT)                              
-                    else:
-                        sensorData = ['0','0','0','0','0','0']                             
-                    print("recv SensorData," + str(sensorData) ,end='',flush=True)
-
-                    #------------create next NN_input--------------
-                    currentState = self.env.set_diffState(sensorData)
-                    print("currentState," + str(currentState) ,end='',flush=True)
-
-                    NN_input = self.env.reshaped_sano_NNinput()
-                    print("reshape NN_input," + str(NN_input) ,end='',flush=True)
-
-                print('End Episode %d : steps %d : x %d : y %d : action %d reward %d' % (episode, s , currentState[0], currentState[1], selectedAction, reward),end='\n',flush=True)
-
-        except KeyboardInterrupt:
-            if self.isUseBLE:
-                self.connector.dispose()
-
-            if self.isIOControl:
-                self.IOControl.dispose()
+        history = self.model.fit(inputs, targets, epochs=20, verbose=0)
+        
+        return history
 
 
-mclass = Main(True,False)
-mclass.start()
+# EOF Utility
 
-#ram size over error ???
-#sudo apt-get remove python-librabbitmq
-#sudo pip install librabbitmq
 
-#delete print function (future)
-
-#EOF main
 
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-from __future__ import print_function
 
-import os
-import sys
-from time import sleep
-import datetime
-import RPi.GPIO as GPIO
+#load data start
 
-from RN42 import RN42
-
-class BLEConnector():
-    # please change MAC Address
-    BLE_DEVICE_MAC_ADDRESS = "00:06:66:8C:D5:EA"
-    DEVICE_NAME = "raspberryPi"
-    PORT_NUM = 1
-    RECV_SIZE = 128 #1024
-    RETRY_NUM = 10
-    WAIT_SEND = 4
-    WAIT_RECV = 0.5
-    WAIT_RETRY = 1
-
-    def __init__(self, testPrint = False):
-        self.bleConnector = RN42(DEVICE_NAME, BLE_DEVICE_MAC_ADDRESS, PORT_NUM)
-        self.bleConnector.connectBluetooth(self.bleConnector.bdAddr,self.bleConnector.port)
-        self.testPrint = testPrint
-
-    def get_sensor_data(self, pinNum):
-        rawdata = ''
-
-        while 1:
-            word = self.bleConnector.sock.recv(RECV_SIZE)
-            # convert bytes to string
-            rawdata += word.decode('utf-8')
-            
-            if self.testPrint:
-                print("rawData(conutinue)" + rawdata, end='\n',flush=True)
-            
-            if rawdata.find('\n') > 0:                           
-                break                       
-            
-            time.sleep(WAIT_RECV)
-
-        if self.testPrint:
-            print("rawData(complete)" + rawdata, end='\n',flush=True)
-                
-        return rawdata
-
-    def set_degree_and_get_sensor(self, degX, degY, pinNum):
-        retryCount = 0
-        command = "1,XY," + str(degX) + "," + str(degY)
-        self.bleConnector.sock.send(command)
-        time.sleep(WAIT_SEND)
-
-        # get sensor data & retry
-        while 1:
-            data = self.get_sensor_data(pinNum)
-
-            if data == "retry":
-                retryCount += 1
-
-                if retryCount >= RETRY_NUM:
-                    print("can't recv data:" + str(retryCount), end='\n')
-                    return data
-                else:
-                    print("retry part:" + str(retryCount), end='\n')
-                    self.bleConnector.sock.send(command)
-                    time.sleep(WAIT_SEND)
-            else:
-                return data
-
-    def get_max_sensor(self, pinNum):
-        retryCount = 0
-        #A : max searcher
-        command = "1,A,0,0"
-        self.bleConnector.sock.send(command)
-        time.sleep(WAIT_SEND)
-
-        # get sensor data & retry
-        while 1:
-            data = self.get_sensor_data(pinNum)
-
-            if data == "retry":
-                retryCount += 1
-                if retryCount >= RETRY_NUM:
-                    print("can't recv data:" + str(retryCount), end='\n')
-                    return data
-                else:
-                    print("retry part:" + str(retryCount), end='\n')
-                    self.bleConnector.sock.send(command)
-                    time.sleep(WAIT_SEND)
-            else:
-                return data
-
-    def dispose(self):
-        self.bleConnector.disconnect(self.bleConnector.sock)
-
-# EOF connector
-
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-from __future__ import print_function
-
-import os
 import numpy as np
-import sys
-import time
+import os
+
+class load:
+    def __init__(self,version):
+        self.width = 15
+        self.height = 8
+        self.channel = 6
+
+        npx = []
+        npx_test = []
+
+        if version == 5:
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0218_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0219_normal.csv',delimiter=","))         
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0222_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0223_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0225_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0226_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0227_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0228_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0304_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0501_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0503_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0513_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0514_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0515_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0517_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0520_normal.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\norm_0_1023\\0522_normal.csv',delimiter=","))
+
+            npx_test.extend(np.loadtxt('Input\\norm_0_1023\\0220_normal_t.csv',delimiter=","))
+            npx_test.extend(np.loadtxt('Input\\norm_0_1023\\0518_normal_t.csv',delimiter=","))
+            npx_test.extend(np.loadtxt('Input\\norm_0_1023\\0521_normal_t.csv',delimiter=","))
+
+        elif version == 4:
+            npx.extend(np.loadtxt('Input\\v4\\1.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\v4\\2.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\v4\\3.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\v4\\4.csv',delimiter=","))
+            npx_test = np.loadtxt('Input\\v4\\5.csv',delimiter=",")
+        elif version == 3:
+            npx.extend(np.loadtxt('Input\\v3\\1.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\v3\\2.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\v3\\3.csv',delimiter=","))
+            npx.extend(np.loadtxt('Input\\v3\\4.csv',delimiter=","))
+            npx_test = np.loadtxt('Input\\v3\\5.csv',delimiter=",")
+        elif version == 2:
+            npx.extend(np.loadtxt('Resources\\Ape-X_v2\\v4\\1.csv',delimiter=","))
+            npx.extend(np.loadtxt('Resources\\Ape-X_v2\\v4\\2.csv',delimiter=","))
+            npx.extend(np.loadtxt('Resources\\Ape-X_v2\\v4\\1.csv',delimiter=","))
+            npx.extend(np.loadtxt('Resources\\Ape-X_v2\\v4\\1.csv',delimiter=","))
+            npx_test = np.loadtxt('Resources\\Ape-X_v2\\v4\\t.csv',delimiter=",")
+
+        self.maze_list = np.reshape(npx,[-1,self.width,self.height,self.channel])
+
+        testl1 = self.maze_list[0]
+        testl2 = self.maze_list[1]
+
+        self.test_list = np.reshape(npx_test,[-1,self.width,self.height,self.channel])
+
+    def getAllData(self):
+        return self.maze_list, self.test_list
+
+    def getData(self, isTest=False):
+         if isTest == True:
+            return self.test_list
+         else:
+            return self.maze_list
+
+
+
+
+import glob
+import os
+from datetime import datetime
+import pandas as pd
+
+class csv_concatter():
+    def __init__(self, capacity):
+        SOURCE_DIR = "C:\\Development\\"
+
+        log_files = glob.glob(SOURCE_DIR + "\\*.csv")
+
+        progress = 0
+
+        csv_list = []
+
+        for log_file in log_files:
+            if progress % 10 == 0:
+                print(str(progress) + "/" + str(len(log_files)))
+            progress += 1
+            
+            df = pd.read_csv(log_file, engine='python')
+            csv_list.append(df)
+
+        df = pd.concat(csv_list)
+
+        df.to_csv(SOURCE_DIR + "\\concate.csv", index = False, encoding='utf-8')
+
 import random
+import shutil
 
-class Environment():
+class file_splt():
     def __init__(self):
-        self.state_size = 12
-        self.state_length = 4
-        self.ad_max = 1023.0
+        SOURCE_DIR = "C:\\Development\\source\\"
+        TRAIN_DIR = "C:\\Development\\dest\\train\\"
+        TRAIN_VAL_DIR = "C:\\Development\\dest\\train_val\\"
+        TEST_DIR = "C:\\Development\\dest\\test\\"
+
+        os.makedirs(TRAIN_DIR, exist_ok = True)
+        os.makedirs(TRAIN_VAL_DIR, exist_ok = True)
+        os.makedirs(TEST_DIR, exist_ok = True)
+
+        image_files = glob.glob(SOURCE_DIR + "*.csv")
+        random.shuffle(image_files)
+
+        progress = 0
+
+        train_len = int(len(image_files) * 0.8)
+        for i in range(train_len):
+            shutil.move(image_files[i], TRAIN_DIR)
+    
+            progress += 1
+            if (progress % 100 == 0):
+                print(str(progress) + "/" + str(len(image_files)))
+
+        val_len = int((len(image_files) - train_len) / 2)
+        for i in range(train_len, train_len + val_len):
+            shutil.move(image_files[i], TRAIN_VAL_DIR)
+
+            progress += 1
+            if (progress % 100 == 0):
+                print(str(progress) + "/" + str(len(image_files)))
+
+        for i in range(train_len + val_len, len(image_files)):
+            shutil.move(image_files[i], TEST_DIR)
+
+            progress += 1
+            if (progress % 100 == 0):
+                print(str(progress) + "/" + str(len(image_files)))
+
+        print("end")
+
+# loadData EOF
+
+
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+#env start
+import os
+import sys
+import random
+import numpy as np
+
+class bias(object):
+    def make(self, tData, vData, env_name="", targetRate = 0.995):
+        self.env_name = env_name
+        self.targetRate = targetRate
+        self.width = 15
+        self.height = 8
+        self.channel = 6
+        self.additionalChannel = 6
+        self.index_teacher = 5
+        self.field_all = []
+        self.field = []
+        self.test_fields = []
+        self.renderData = []
         self.reward = 0
         self.done = False
-        self.currentState = []
-        self.isOverRange = False
+        self.action_space = 5
         self.selectedAction = 0
-        self.currentDegX = 0
-        self.currentDegY = 0
-        self.XdegMin = 0
-        self.XdegMax = 14
-        self.YdegMin = 0
-        self.YdegMax = 7
-        self.width = 150
-        self.height = 80
-
-    def reshaped_sano_NNinput(self):
-        #for sano model
-        return np.reshape(self.currentState[2:], [1, self.state_size])[np.newaxis, :, :]
-
-    def preprocess(self, observation):
-        #string to float
-        float_observation = [float(s) for s in observation]
-        tmp = float_observation[2:14]
-
-        return np.reshape(tmp, (1,self.state_size))
-
-    def get_initial_state(self, observation):
-        #string to float
-        float_observation = [float(s) for s in observation]
-
-        state = [float_observation for _ in range(self.state_length)]
-
-        return np.stack(state, axis=0)
-
-    # Reset flags and Get initial position
-    def initialize(self):
-        self.reward = 0
-        self.isOverRange = False
-        self.done = False
-        self.currentDegX = 0
-        self.currentDegY = 0
-
-        return self.get_random_degree_and_state()
-
-    def get_random_degree_and_state(self):
-        self.currentDegX = random.randint(self.XdegMin,self.XdegMax) * 10
-        self.currentDegY = random.randint(self.YdegMin,self.YdegMax) * 10
 
         self.currentState = []
-        self.currentState.append(self.currentDegX)
-        self.currentState.append(self.currentDegY)
+        self.threshold = 0.995
+        self.currentMax = 0
+        self.currentTarget = []
+        self.oldState = []
+        self.is_overRange = False
+        
+        self.reward_not_target = -1
+        self.reward_out_range = -1
+        self.reward_continue = 0
+        self.reward_complete = 1
+        self.history = []
 
-        for i in range(self.state_size):
+        self.field_all = np.array(tData) #np.reshape(npx,[-1,self.width,self.height,self.channel])
+        self.test_fields = np.array(vData) #np.reshape(npx_test,[-1,self.width,self.height,self.channel])
+
+        self.reset()
+
+        return self
+
+    def reset(self,isChangeMap=True, isTest=False):
+        self.is_overRange = False
+        self.done = False
+        self.history = []
+
+        if isChangeMap:
+            self.currentTarget = []
+
+            if isTest == True:
+                self.field = np.array(self.test_fields[random.randint(0,len(self.test_fields) - 1)])
+            else:
+                index = random.randint(0,len(self.field_all) - 1)
+                self.field = np.array(self.field_all[index])
+
+        x = random.randint(0,self.width - 1)
+        y = random.randint(0,self.height - 1)
+
+        # ch0~4
+        self.currentState = []
+        self.currentState.append(x)
+        self.currentState.append(y)
+        
+        for i in self.field[x,y]:
+            self.currentState.append(i)
+
+        for j in range(self.additionalChannel):
             self.currentState.append(0)
+        self.oldState = np.array(self.currentState)
+
+        if isChangeMap:
+            self.set_threashold()
 
         return self.currentState
 
-    #at first (not including diff)
-    def set_currentState(self, observation):
-        #observation is string 
+
+    def set_threashold(self, point=None):
+        #np.set_printoptions(threshold=np.inf)
+
+        disp = []
+        tmpMax = 0.0
+        self.currentMax = 0.0
+        for y in range(self.height):
+            x_list = []
+            for x in range(self.width):
+                x_list.append(self.field[x,y,self.index_teacher])
+            tmpMax = max(x_list)
+            if tmpMax > self.currentMax:
+                self.currentMax = tmpMax
+
+        self.threshold = self.currentMax * self.targetRate
+
+        #set targetList
+        for y in range(self.height):
+            x_list = []
+            for x in range(self.width):
+                a = self.field[x,y,self.channel - 1]
+                if self.field[x,y,self.channel - 1] > self.threshold:
+                    x_list.append([x,y])
+            self.currentTarget.extend(x_list)
+
+
+
+    def render(self,episode, step, filePath='', number=0):
+        np.set_printoptions(threshold=np.inf,suppress=True)
+
+        self.renderData = np.array([
+                       ['__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__'],
+                       ['__','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','__'],
+                       ['__','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','__'],
+                       ['__','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','__'],
+                       ['__','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','__'],
+                       ['__','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','__'],
+                       ['__','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','__'],
+                       ['__','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','__'],
+                       ['__','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','   ','__'],
+                       ['__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__','__']])
+
+        copy_currentTarget = []
+
+        for copy_currentTarget in self.currentTarget:
+            self.renderData[int(copy_currentTarget[1])+1,int(copy_currentTarget[0])+1] = 'x'
+
+        copy_history = []
+        for copy_history in self.history:
+            self.renderData[int(copy_history[0]+1),int(copy_history[1])+1] = copy_history[2]
+
+        if self.renderData[int(self.currentState[1]+1),int(self.currentState[0])+1] == 'x':
+            self.renderData[int(self.currentState[1]+1),int(self.currentState[0])+1] = 'k'
+        else:
+            if self.selectedAction != 4:
+                self.renderData[int(self.currentState[1]+1),int(self.currentState[0])+1] = 'o'
+
+        with open(filePath,'a') as f:
+            f.write('actNumber:' + str(number) + ',episode:' + str(episode) + ',step:' + str(step) + '\n')
+            f.write(str(self.renderData) + '\n')
+
+        np.set_printoptions(threshold=1000,suppress=True)
+
+        return self.get_renderData()
+
+
+    def get_renderData(self):
+        return self.format_array()
+
+
+    def format_array(self):
+        n = len(self.renderData) - 1
+        ret = "FIELD_DATA_,"
+        for i, x in enumerate(self.renderData):
+            if i != 0:
+                ret += ' '
+            ret += ', '.join(['{}'.format(xx) for xx in x])
+            if i != n:
+                ret += '\n'
+        return ret
+
+
+
+    def get_reward(self, actNum):
+        reward = self.reward_continue
+        isOverThreashold = False
+        is_completed = False
+
+        if self.currentState[self.index_teacher + 2] > self.threshold:
+            isOverThreashold = True
+
+        if actNum == 4:
+            is_completed = True
+
+            if isOverThreashold:
+                reward = self.reward_complete                
+            else:
+                 reward = self.reward_not_target   
+                 
+        return reward, is_completed, isOverThreashold
+
+
+
+    def step(self, act):
         tmpState = np.array(self.currentState)
+        self.selectedAction = act
+        isOverThreashold = False
+        #parser = argparse.ArgumentParser()
+        #parser.add_argument('--isOverThreashold', type=bool, default=False, help='false:not goal position / true:goal position')
+        #args = parser.parse_args()
 
-        #string to float
-        float_observation = [float(s) for s in observation]
+        if self.is_overRange == True:
 
-        #normalize
-        #tmpState[2:8] = (float_observation[0:6] / self.ad_max)
-        tmpState[2] = float_observation[0]/self.ad_max
-        tmpState[3] = float_observation[1]/self.ad_max
-        tmpState[3] = float_observation[2]/self.ad_max
-        tmpState[5] = float_observation[3]/self.ad_max
-        tmpState[6] = float_observation[4]/(self.ad_max * 4.0)
-        tmpState[7] = float_observation[5]/self.ad_max
+            self.reward = self.reward_out_range
+            self.done = True
+            return self.currentState, self.reward, self.done, False
 
-        self.currentState = np.array(tmpState)
+        if act == 0:
+            tmp = [tmpState[1],tmpState[0],"r"]
+            self.history.append(tmp)    
+            tmpState[0] += 1
 
-        return self.currentState
+        elif act == 1:
+            tmp = [tmpState[1],tmpState[0],"l"]
+            self.history.append(tmp)
+            tmpState[0] -= 1
+        elif act == 2:
+            tmp = [tmpState[1],tmpState[0],"d"]
+            self.history.append(tmp)
+            tmpState[1] += 1
+        elif act == 3:
+            tmp = [tmpState[1],tmpState[0],"u"]
+            self.history.append(tmp)
+            tmpState[1] -= 1
+        elif act == 4:
+            tmp = [tmpState[1],tmpState[0],"s"]
+            self.history.append(tmp)
+            tmpState[0] += 0
+            tmpState[1] += 0
 
-    #set state (including diff)
-    def set_diffState(self, observation):
-        tmpState = np.array(self.currentState)
+        if tmpState[0] <= (self.width-1) and tmpState[0] >= 0 and tmpState[1] <= (self.height-1) and tmpState[1] >= 0:
+            self.is_overRange = False
+        else:
+            self.is_overRange = True
+            self.reward = self.reward_out_range
+            self.done = True
+            return self.currentState, self.reward, self.done, False
 
         nextState = np.zeros(14)
-        #set current degree
         nextState[0] = tmpState[0]
         nextState[1] = tmpState[1]
+        nextState[2:8] = np.array(self.field[int(tmpState[0]),int(tmpState[1])][0:6])
 
-        #string to float
-        float_observation = [float(s) for s in observation]
-
-        #normalize
-        #nextState[2:8] = (float_observation[0:6] / self.ad_max)
-        nextState[2] = float_observation[0]/self.ad_max
-        nextState[3] = float_observation[1]/self.ad_max
-        nextState[3] = float_observation[2]/self.ad_max
-        nextState[5] = float_observation[3]/self.ad_max
-        nextState[6] = float_observation[4]/(self.ad_max * 4.0)
-        nextState[7] = float_observation[5]/self.ad_max
-        
-
-        #diff
         nextState[8] = nextState[2] - tmpState[2]
         nextState[9] = nextState[3] - tmpState[3]
         nextState[10] = nextState[4] - tmpState[4]
@@ -556,129 +713,93 @@ class Environment():
         nextState[12] = nextState[6] - tmpState[6]
         nextState[13] = nextState[7] - tmpState[7]
 
+        self.oldState = np.array(self.currentState)
         self.currentState = np.array(nextState)
 
-        return self.currentState
+        self.reward, self.done, isOverThreashold = self.get_reward(act)
 
-    # reshape for NN input
-    def get_NNInput(self, isFirstPoint = False):
-        if isFirstPoint:
-            return np.array(self.currentState[2:14])
-        else:
-            return np.array(self.currentState[2:14])
+        return self.currentState, self.reward, self.done, isOverThreashold
 
-    
-    def update_deg_and_check(self, actNum):
-        tmpState = np.array(self.currentState)
-        self.selectedAction = actNum
 
-        infoArgs = ''
+    def SetDebugDeg(self, x,y):
+        isOverThreashold = False
+
         #parser = argparse.ArgumentParser()
         #parser.add_argument('--isOverThreashold', type=bool, default=False, help='false:not goal position / true:goal position')
-        #usage: tempModule.py [-h] [--isOverThreashold ISOVERTHREASHOLD]
-        #tempModule.py: error: unrecognized arguments: 0
-        #infoArgs = parser.parse_args()
-
-        if self.isOverRange == True:
-            # print('allready out range')
-            self.reward = -1
-            self.done = True
-            return self.currentState, self.reward, self.done, infoArgs
+        #args = parser.parse_args()
         
-        #tmpState[0] = Axis-X, [1] = Axis-Y
-        if actNum == 0:
-            #tmp = [tmpState[1],tmpState[0],"right"]
-            #self.history.append(tmp)    
-            tmpState[0] += 10
+        debugState = np.array(self.currentState)
 
-        elif actNum == 1:
-            #tmp = [tmpState[1],tmpState[0],"left"]
-            #self.history.append(tmp)
-            tmpState[0] -= 10
-        elif actNum == 2:
-            #tmp = [tmpState[1],tmpState[0],"down"]
-            #self.history.append(tmp)
-            tmpState[1] += 10
-        elif actNum == 3:
-            #tmp = [tmpState[1],tmpState[0],"up"]
-            #self.history.append(tmp)
-            tmpState[1] -= 10
-        elif actNum == 4:
-            #tmp = [tmpState[1],tmpState[0],"stop"]
-            #self.history.append(tmp)
-            tmpState[0] += 0
-            tmpState[1] += 0
+        nextState = np.zeros(14)
+        nextState[0] = x
+        nextState[1] = y
+        nextState[2:8] = np.array(self.field[int(x),int(y)][0:6])
 
-        #check limit (after update)
-        if tmpState[0] <= (self.width-10) and tmpState[0] >= 0 and tmpState[1] <= (self.height-10) and tmpState[1] >= 0:
-            self.isOverRange = False
-            self.reward = 0
-            self.done = False
-            self.currentState = np.array(tmpState)
-        else:
-            # out of range
-            self.isOverRange = True
-            self.reward = -1
-            self.done = True
-            
-        return self.currentState, self.reward, self.done, infoArgs
+        nextState[8] = nextState[2] - debugState[2]
+        nextState[9] = nextState[3] - debugState[3]
+        nextState[10] = nextState[4] - debugState[4]
+        nextState[11] = nextState[5] - debugState[5]
+        nextState[12] = nextState[6] - debugState[6]
+        nextState[13] = nextState[7] - debugState[7] 
 
-# EOF envi
+        self.currentState = np.array(nextState)
 
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-from __future__ import print_function
+        isOverThreashold = False
+        self.reward, self.done, isOverThreashold  = self.get_reward()
 
-import os
-import numpy as np
+        return self.currentState, self.reward, self.done, isOverThreashold
 
-from time import sleep
-import RPi.GPIO as GPIO
-import sys
-import time
-import datetime
-import random
+#memo
+#inputは全部同じにしてresetがかかっても同じ入力が選択されるように加工する
+#設定時間かかる
+#方針
+#1.sano model読み込みのエラーが解消しない場合
+#  1.1.
 
-class IOControl():
-    # ----- IO Settings -----
-    # Please check io configuration
-    GPIO_POUT_LED_RED = 26
-    GPIO_POUT_LED_BLUE = 27
-    GPIO_PIN_COLLECT = 28
-    GPIO_PIN_PREDICT = 29
+#ストーリー
+#何をしたかったのか
+#　→利用シーンで考える：どういったときに、どこで使うものか、何を対象として？
+#障害は？なぜCAMではいけなかったか。
+#　→監視感
+#代替品としてこれまで何を試したのか。
+#　→〇〇〇、△△△、...
+#辿り着いた代替品
+#　→
+#課題は？
+#　→視野角、識別方法
+#どのように解決するか　←今ココ
+#　→AI?
+#実際の開発を意識しながら行うことにした。
 
-    REWARD_CLEAR = 1
-    REWARD_FAILED = -1
+#実際の開発
+#アジャイル開発？
+#専任ではないため具体的な期日は決められない。
 
-    def __init__(self):
-        self.test = True
-        #-------------BLE device connection part-------------
-        GPIO.setmode(GPIO.BCM)
-        #from alexa to IO (using node-RED)
-        GPIO.setup(GPIO_PIN_COLLECT,GPIO.IN)
-        #GPIO.setup(GPIO_POUT_LED_RED,GPIO.OUT)
-        #GPIO.setup(GPIO_POUT_LED_BLUE,GPIO.OUT)
+#0.ステークホルダー要求から設計
+#1.システム構成図
+#  ベースとなるアーキテクチャ
+#2.各デバイスの役割、関連図
+#3.DB設計
+#4.
 
-    def checkRequest(self):
-        #if pin XX is High => TRUE
-        #else => FALSE
-        if GPIO.input(GPIO_PIN_COLLECT) == GPIO.HIGH :
-            return True
-        else :
-            return False
+#
+#CAMモジュールからのimageデータをエッジでAI入力の形式に加工
+#センサを3台横並びと同じ画角で。
+#センサーサイド、サーバーサイドで分けられるようにする
+#開発手順、実運用を考えた時、実際に作成しようとしているシステムが
+#どれに当てはまるのか
+#センサーノード間の通信方法は？ネットワークトポロジー(メッシュ、スター）
+#　→電源供給は電池によるものか、コンセントからか（安定的か）
+#複数センサーノード（視野拡大のため）を識別する必要がある。
+#　→機器IDの導入
+#シンクノード、センサノード、中継ノード
+#MQTT(複数接続は？） pub/sub
+#接続
+#39チャネルそれぞれアドバタイジングしていく
+#エラー系（ダウン）の検知と再送の方法
+#受信データの欠損を検知できるか？(checksum)
+#セキュリティの問題をどう対処するか？
+#DBを使うとしたら、主キーは？TimeStamp??（DBあまりよくわかってない）
 
-    def setComplete(self, reward):
-        # reset status
-        GPIO.set(GPIO_POUT_LED_RED, GPIO.LOW)
-        GPIO.set(GPIO_POUT_LED_BLUE, GPIO.LOW)
-
-        if reward == REWARD_CLEAR:
-            GPIO.set(GPIO_POUT_LED_BLUE, GPIO.HIGH)
-        elif reward == REWARD_FAILED:
-            GPIO.set(GPIO_POUT_LED_RED, GPIO.HIGH)
-
-
-    def dispose(self):
-        GPIO.cleanup()
-
-# EOF IOControl
+from keras import backend as K
+load(fileName, custom_objects={"K":K,})
